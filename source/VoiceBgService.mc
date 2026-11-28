@@ -166,6 +166,13 @@ class VoiceBgService extends System.ServiceDelegate {
             return;
         }
 
+        // Persist confirmed doorbell ACK before transmitting so a 30s OS watchdog kill
+        // (when ConnectionListener.onComplete does not fire in ServiceDelegate) never
+        // loses progress if the phone later leaves range.
+        if (ackChanged) {
+            persistBgMeta(0);
+        }
+
         var stats = System.getSystemStats();
         VoiceProto.vlog("SV BG wake=" + _wakeCount + " door=" + fromDoorbell + " cur=" + _cursor + "/" + _headSeq + " free=" + stats.freeMemory);
 
@@ -286,5 +293,26 @@ class VoiceBgService extends System.ServiceDelegate {
             payload["z"] = _ackTz as Array<Application.PropertyValueType>;
         }
         Background.exit(payload);
+    }
+
+    (:debug)
+    public function testPersistDoorbellAck(parsedAck as Number, headSeq as Number) as Boolean {
+        _headSeq = headSeq;
+        _wakeEpoch = Time.now().value();
+        var bg = VoiceProto.readIntArray(VoiceProto.K_BG_META, 5);
+        if (bg != null) {
+            _bgAckedSeq = bg[0];
+            _lastSentSeq = bg[1];
+            _wakeCount = bg[2];
+            _prevWakeEpoch = bg[3];
+            _lastErr = bg[4];
+        }
+        _wakeCount++;
+        if (parsedAck > _bgAckedSeq && parsedAck < _headSeq) {
+            _bgAckedSeq = parsedAck;
+            persistBgMeta(0);
+            return true;
+        }
+        return false;
     }
 }

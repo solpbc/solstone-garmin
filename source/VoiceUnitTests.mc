@@ -466,7 +466,17 @@ function testStaleFgCrashDrainAndHelloAutoLink(logger as Test.Logger) as Boolean
     Test.assertEqual(tx.lastTzLat100(), 3974);
     Test.assertEqual(tx.lastTzLon100(), -10498);
 
+    // BG doorbell ACK persists to K_BG_META immediately before TX (survives 30s ServiceDelegate watchdog)
+    var bgSvc = new VoiceBgService();
+    Test.assert(bgSvc.testPersistDoorbellAck(12, 20));
+    var bgMeta = VoiceProto.readIntArray(VoiceProto.K_BG_META, 5);
+    Test.assert(bgMeta != null);
+    if (bgMeta != null) {
+        Test.assertEqual(bgMeta[0], 12);
+    }
+    Test.assert(!bgSvc.testPersistDoorbellAck(12, 20));
+
     Storage.clearValues();
-    logger.debug("Stale-FG crash-drain heartbeat guard and SLVS hello auto-link verified");
+    logger.debug("Stale-FG crash-drain heartbeat guard, SLVS hello auto-link, and BG ACK pre-TX persistence verified");
     return true;
 }
