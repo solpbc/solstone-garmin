@@ -15,6 +15,8 @@ module SunArc {
     const PHI = 1.6180339887f;
     const GOLD = 0xFFCC33;
     const ORANGE = 0xE8913A;
+    // The sun's peak over black. With no halo under it, 0.38 keeps the brightness the sun had over one.
+    const SUN_PEAK = 0.38f;
 
     enum Style {
         STYLE_FULL = 0,     // AMOLED, display on: the full sky over black
@@ -169,54 +171,6 @@ module SunArc {
         return (r.toNumber() << 16) | (g.toNumber() << 8) | b.toNumber();
     }
 
-    // Source-over of rgb at alpha a onto an opaque base.
-    function over(base as Number, rgb as Number, a as Numeric) as Number {
-        var k = clamp(a, 0.0f, 1.0f);
-        var r = ((base >> 16) & 0xFF) * (1 - k) + ((rgb >> 16) & 0xFF) * k;
-        var g = ((base >> 8) & 0xFF) * (1 - k) + ((rgb >> 8) & 0xFF) * k;
-        var b = (base & 0xFF) * (1 - k) + (rgb & 0xFF) * k;
-        return (r.toNumber() << 16) | (g.toNumber() << 8) | b.toNumber();
-    }
-
-    function lin(v as Number) as Float {
-        var c = v / 255.0f;
-        return c <= 0.04045f ? c / 12.92f : Math.pow((c + 0.055f) / 1.055f, 2.4f).toFloat();
-    }
-
-    function toLab(rgb as Number) as Array<Float> {
-        var r = lin((rgb >> 16) & 0xFF);
-        var g = lin((rgb >> 8) & 0xFF);
-        var b = lin(rgb & 0xFF);
-        var l = Math.pow(0.4122214708f * r + 0.5363325363f * g + 0.0514459929f * b, 1.0f / 3).toFloat();
-        var m = Math.pow(0.2119034982f * r + 0.6806995451f * g + 0.1073969566f * b, 1.0f / 3).toFloat();
-        var s = Math.pow(0.0883024619f * r + 0.2817188376f * g + 0.6299787005f * b, 1.0f / 3).toFloat();
-        return [0.2104542553f * l + 0.7936177850f * m - 0.0040720468f * s,
-                1.9779984951f * l - 2.4285922050f * m + 0.4505937099f * s,
-                0.0259040371f * l + 0.7827717662f * m - 0.8086757660f * s];
-    }
-
-    function channel(v as Float) as Number {
-        var c = v <= 0.0031308f ? v * 12.92f : 1.055f * Math.pow(v > 0 ? v : 0.0f, 1 / 2.4f) - 0.055f;
-        var n = (c * 255 + 0.5f).toNumber();
-        return n < 0 ? 0 : (n > 255 ? 255 : n);
-    }
-
-    // The twilight glow's colour: gold toward sol orange in OKLab as the evening deepens.
-    function goldToOrange(f as Float) as Number {
-        var t = clamp(f, 0.0f, 1.0f);
-        var a = toLab(GOLD);
-        var b = toLab(ORANGE);
-        var c0 = a[0] + (b[0] - a[0]) * t;
-        var c1 = a[1] + (b[1] - a[1]) * t;
-        var c2 = a[2] + (b[2] - a[2]) * t;
-        var l = Math.pow(c0 + 0.3963377774f * c1 + 0.2158037573f * c2, 3).toFloat();
-        var m = Math.pow(c0 - 0.1055613458f * c1 - 0.0638541728f * c2, 3).toFloat();
-        var s = Math.pow(c0 - 0.0894841775f * c1 - 1.2914855480f * c2, 3).toFloat();
-        return (channel(4.0767416621f * l - 3.3077115913f * m + 0.2309699292f * s) << 16)
-            | (channel(-1.2684380046f * l + 2.6097574011f * m - 0.3413193965f * s) << 8)
-            | channel(-0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * s);
-    }
-
     // The arc a sun travels on a w×h screen: [ox, oy, arcRadius, startAngle, sweep, sunRadius].
     function scene(w as Number, h as Number) as Array<Float> {
         var mn = (w < h ? w : h).toFloat();
@@ -245,20 +199,17 @@ module SunArc {
         return [sc[0] + sc[2] * Math.cos(ang).toFloat(), sc[1] + sc[2] * Math.sin(ang).toFloat()];
     }
 
-    // A radial glow as stepped rings over black: a -> 0.45a -> 0 at 0 / 38% / 100% of r.
-    function glow(dc as Graphics.Dc, x as Float, y as Float, r as Float, a as Float, rgb as Number) as Void {
-        if (a < 0.004f) {
-            return;
-        }
-        var steps = 14;
-        for (var i = 0; i < steps; i++) {
-            var v = 1.0f - i.toFloat() / steps;
-            var va = v <= 0.38f ? a * (1 - 0.55f * v / 0.38f) : a * 0.45f * (1 - (v - 0.38f) / 0.62f);
-            var vn = 1.0f - (i + 1).toFloat() / steps;
-            var inner = vn <= 0.38f ? a * (1 - 0.55f * vn / 0.38f) : a * 0.45f * (1 - (vn - 0.38f) / 0.62f);
-            dc.setColor(scale(rgb, (va + inner) / 2), Graphics.COLOR_TRANSPARENT);
-            dc.fillCircle(x.toNumber(), y.toNumber(), (r * v).toNumber());
-        }
+    const BOW_CX = 1.057687783f;
+    const BOW_CY = -10.992189457f;
+
+    // A point on a beam's edge from the tip (t = 0) to its base corner (t = 1); side -1 mirrors it.
+    function bowAt(t as Float, bxn as Numeric, byn as Numeric, side as Float) as Array<Float> {
+        var bx = bxn.toFloat();
+        var by = byn.toFloat();
+        var u = 1.0f - t;
+        var x = 2 * u * t * BOW_CX + t * t * bx;
+        var y = u * u * -13.5f + 2 * u * t * BOW_CY + t * t * by;
+        return [(x * side).toFloat(), y.toFloat()];
     }
 
     // The mark: ten beams on a base circle around a ring, tip radius r.
@@ -272,20 +223,19 @@ module SunArc {
         var rot = Math.toRadians(36.0f * k);
         var cr = Math.cos(rot);
         var sr = Math.sin(rot);
-        // tip -> right base along a slightly bowed edge, base arc, left base -> tip
+        // tip -> right base along the mark's inward-bowed edge (one quadratic, its control point
+        // the mark's own), base arc, left base -> tip
         var raw = [] as Array<Array<Float>>;
         raw.add([0.0f, -13.5f]);
         for (var i = 1; i <= 4; i++) {
-            var f = i / 4.0f;
-            raw.add([(bx * f).toFloat(), (-13.5f + (by + 13.5f) * f).toFloat()]);
+            raw.add(bowAt(i / 4.0f, bx, by, 1.0f));
         }
         for (var j = 1; j < 4; j++) {
             var ang = -Math.PI / 2 + half - (2 * half) * j / 4.0f;
             raw.add([(base * Math.cos(ang)).toFloat(), (base * Math.sin(ang)).toFloat()]);
         }
         for (var i2 = 4; i2 >= 1; i2--) {
-            var f2 = i2 / 4.0f;
-            raw.add([(-bx * f2).toFloat(), (-13.5f + (by + 13.5f) * f2).toFloat()]);
+            raw.add(bowAt(i2 / 4.0f, bx, by, -1.0f));
         }
         for (var p = 0; p < raw.size(); p++) {
             var x = raw[p][0] * s;
@@ -355,8 +305,6 @@ module SunArc {
                 dc.setColor(ink, Graphics.COLOR_TRANSPARENT);
                 dc.fillCircle(rx.toNumber(), ry.toNumber(), rr < 2 ? 2 : rr.toNumber());
             } else {
-                dc.setColor(scale(GOLD, op * 0.14f), Graphics.COLOR_TRANSPARENT);
-                dc.fillCircle(rx.toNumber(), ry.toNumber(), (rr * 4.2f).toNumber());
                 dc.setColor(scale(GOLD, op), Graphics.COLOR_TRANSPARENT);
                 dc.fillCircle(rx.toNumber(), ry.toNumber(), rr < 1 ? 1 : rr.toNumber());
             }
@@ -385,19 +333,13 @@ module SunArc {
         var p = pointAt(sc, clamp(t, 0.0f, 1.0f));
         var up = t > -0.02f && t < 1.02f;
         if (style == STYLE_FULL) {
-            if (f[3] > 0.001f) {
-                var q = pointAt(sc, f[4]);
-                glow(dc, q[0], q[1], sc[5] * PHI * PHI, 0.62f * f[3], goldToOrange(0.3f + 0.5f * f[5]));
-            }
-            var dayA = 0.22f * env * (1 - night);
-            if (night < 1 && up) {
-                glow(dc, p[0], p[1], sc[5] * PHI, dayA, GOLD);
-            }
+            // No halo and no twilight glow: these screens show 16-bit colour, and a glow this dim gets
+            // only a handful of shades, so it shows as rings rather than light. The sun and the stars carry it,
+            // each a flat shape.
             drawConstellation(dc, sc, f, w, h, null);
             if (up) {
-                var a = 0.2f * env * (1 - night);
-                var under = (night < 1) ? scale(GOLD, dayA) : 0;
-                drawSun(dc, p[0], p[1], sc[5], over(under, GOLD, a), over(under, ORANGE, a), false);
+                var a = SUN_PEAK * env * (1 - night);
+                drawSun(dc, p[0], p[1], sc[5], scale(GOLD, a), scale(ORANGE, a), false);
             }
         } else {
             var ink = style == STYLE_OUTLINE ? 0xAA5500 : 0x555555;
