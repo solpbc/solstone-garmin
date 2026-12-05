@@ -25,10 +25,13 @@ machine names, and signing keys. Reference only public files in this repository
   `--build-stats 0` from `make build`. Do not add speculative layers, unused
   permissions, or helper abstractions without a concrete requirement.
 - **Tie UI state to live audio input.** Surface `REASON_MIC_STALLED`
-  (`Rez.Strings.PillMicStalled`) when the stall watchdog expires without
-  non-empty chunks (do not hide stalls behind an active state). Empty 0-byte
-  audio chunks must never reset the stall watchdog. Never overwrite or clear
-  unconfirmed audio when storage fills.
+  (`Rez.Strings.PillMicStalled`) when the 45 s silence watchdog expires without
+  non-empty chunks or when delivered Opus bytes fall below 70% of nominal rate
+  over a 60 s window (do not hide stalls or sub-realtime capture behind an
+  active state), and seal under-filled segments (`< 85%` of expected bytes) as
+  `FLAG_SEG_PARTIAL` with audio-derived duration. Empty 0-byte audio chunks must
+  never reset the stall watchdog. Never overwrite or clear unconfirmed audio
+  when storage fills.
 - **Enforce the strict 3-permission allowlist.** Declare only `AudioInput`,
   `Background`, and `Communications` in `manifest.xml` (`scripts/check-format.sh`
   enforces this allowlist in `make format-check`). Never add `Sensor`,
@@ -80,13 +83,15 @@ device-specific launch crashes:
 4. **No concurrent `Storage` key races and no per-slab `deleteValue()`:**
    - Foreground is sole writer of slots `0..959` and `K_FG_META (-1)`;
      background is sole writer of `K_BG_META (-2)`.
-   - Disarm temporal wakes on idle launch and on clean `onStop()` when
-     `pendingCount() == 0`; keep the 5-minute temporal wake armed during active
-     recording so `VoiceBgService` drains after an unclean exit once the
-     foreground heartbeat goes stale (`FG_STALE_SEC = 300 s`), while exiting
-     cleanly without touching BLE or foreground-owned `Storage` (persisting
-     `K_BG_META` only if a new doorbell ACK arrived) whenever
-     `isFgHeartbeatAlive()` is true.
+   - Disarm 5-minute background temporal wakes (`Background.deleteTemporalEvent()`)
+     on launch, throughout active `Audio.Capture`, and on clean `onStop()` when
+     `pendingCount() == 0` so the 64 KB background VM never wakes concurrently
+     with active capture and `Storage` writes. Arm `VoiceBgService` background
+     drain only in `shutdown()` when `pendingCount() > 0`. If an unclean exit
+     leaves `fgActive == 1` with unacknowledged slabs, next foreground open
+     reports `END_UNEXPECTED` and drains them oldest-first (and `VoiceBgService`
+     still guards on `isFgHeartbeatAlive()` / `FG_STALE_SEC = 300 s` whenever
+     woken externally).
    - Never call per-slab `Storage.deleteValue()` during continuous turnover
      (tombstones cause multi-second flash compaction freezes). Compact via
      `Storage.clearValues()` only when `pendingCount() == 0` (periodically
@@ -105,7 +110,8 @@ device-specific launch crashes:
    - `ByteArray.decodeNumber(Lang.NUMBER_FORMAT_UINT32, ...)` returns `Long`,
      not `Number`.
    - Maintain 2-button (`enter`, `esc`) and rectangular (`venux1`) usability
-     and resolution-matched launcher SVGs (`40`, `54`, `60`, `65` px).
+     and resolution-matched launcher icons (`40` px 64-colour PNGs for MIP Solar,
+     `54`/`60`/`65` px SVGs).
    - Keep `manifest.xml` strictly limited to verified physical-microphone
      devices (do not include Audio-API-only watches that lack a mic).
 
