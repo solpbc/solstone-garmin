@@ -73,6 +73,9 @@ class VoiceCaptureEngine {
     }
 
     private const STALL_TIMEOUT_MS as Number = 45000; // < 60s attention bound, > 20s flash pause margin
+    private const RATE_WINDOW_MS as Number = 60000;   // 60s sliding byte-rate window for sub-realtime capture detection
+    private const RATE_MIN_PCT as Number = 70;        // < 70% of nominal Opus byte rate flags degraded capture
+    private const SEAL_MIN_PCT as Number = 85;        // < 85% of expected segment bytes forces honest partial seal
     private const SETTLE_MS as Number = 300;
     private const STOP_TIMEOUT_MS as Number = 3000;
     private const INTERRUPT_RETRY_MS as Number = 2000;
@@ -86,11 +89,16 @@ class VoiceCaptureEngine {
     private var _segEpoch as Number = 0;
     private var _tzOffsetMin as Number = 0;
     private var _segStartMs as Number = 0;
+    private var _segBytes as Number = 0;
+    private var _rateWinStarted as Boolean = false;
+    private var _rateWinMs as Number = 0;
+    private var _rateWinBytes as Number = 0;
     private var _sessionHasFirstChunk as Boolean = false;
     private var _segHasFirstChunk as Boolean = false;
     private var _lastChunkMs as Number = 0;
     private var _stateMs as Number = 0;
     private var _stalled as Boolean = false;
+    private var _rateDegraded as Boolean = false;
     private var _interrupted as Boolean = false;
     private var _segRecoveryDone as Boolean = false;
     private var _segsCompleted as Number = 0;
@@ -106,13 +114,14 @@ class VoiceCaptureEngine {
     public function isRecording() as Boolean { return _state != CAP_IDLE; }
     public function sessionHasAudio() as Boolean { return _sessionHasFirstChunk; }
     public function hasLiveAudio() as Boolean {
-        return (_state != CAP_IDLE) && !_wantStopAll && _sessionHasFirstChunk && !_stalled && !_interrupted;
+        return (_state != CAP_IDLE) && !_wantStopAll && _sessionHasFirstChunk && !_stalled && !_rateDegraded && !_interrupted;
     }
     public function isStarting() as Boolean {
-        return (_state != CAP_IDLE) && !_wantStopAll && !_sessionHasFirstChunk && !_stalled && !_interrupted;
+        return (_state != CAP_IDLE) && !_wantStopAll && !_sessionHasFirstChunk && !_stalled && !_rateDegraded && !_interrupted;
     }
     public function isInterrupted() as Boolean { return _interrupted; }
-    public function isStalled() as Boolean { return _stalled; }
+    public function isStalled() as Boolean { return _stalled || _rateDegraded; }
+    public function isRateDegraded() as Boolean { return _rateDegraded; }
     public function segId() as Number { return _segId; }
     public function segEpoch() as Number { return _segEpoch; }
     public function tzOffsetMin() as Number { return _tzOffsetMin; }
@@ -122,8 +131,27 @@ class VoiceCaptureEngine {
     public function stopEndReason() as Number { return _stopEndReason; }
     public function rateKhz() as Number { return _rateKhz; }
 
+    public function nominalBytesPerSec() as Number {
+        return (_rateKhz == 8) ? 2700 : 3600;
+    }
+
+    // Clamp reported segment duration to audio-derived bytes when sub-realtime capture under-filled the segment.
+    public function honestSegDurationMs(relMs as Number) as Number {
+        var bps = nominalBytesPerSec();
+        if (relMs >= 10000 && _segBytes > 0) {
+            var sealMinBytes = (relMs / 1000) * ((bps * SEAL_MIN_PCT) / 100);
+            if (_segBytes < sealMinBytes) {
+                var estMs = ((_segBytes / bps) * 1000) + (((_segBytes % bps) * 1000) / bps);
+                if (estMs > 0 && estMs < relMs) {
+                    return estMs;
+                }
+            }
+        }
+        return relMs;
+    }
+
     public function segElapsedMs() as Number {
-        if (_segStartMs == 0) {
+        if (_state == CAP_IDLE) {
             return 0;
         }
         var dt = System.getTimer() - _segStartMs;
@@ -135,6 +163,7 @@ class VoiceCaptureEngine {
         _wantStopAll = false;
         _sessionHasFirstChunk = false;
         _stalled = false;
+        _rateDegraded = false;
         _interrupted = false;
         _stopEndReason = VoiceProto.END_NONE;
         _lastFailureErr = -1;
@@ -234,11 +263,15 @@ class VoiceCaptureEngine {
         _cb.resetFlags();
         _segHasFirstChunk = false;
         _segRecoveryDone = false;
+        _segBytes = 0;
+        _rateWinStarted = false;
+        _rateWinMs = 0;
+        _rateWinBytes = 0;
         _segEpoch = Time.now().value();
         _tzOffsetMin = captureLocalTzOffsetMin();
         _segStartMs = System.getTimer();
         _lastChunkMs = _segStartMs;
-        // Preserve _stalled across recovery restarts until a real non-empty audio chunk arrives.
+        // Preserve _stalled and _rateDegraded across recovery restarts until real full-rate audio resumes.
         try {
             Capture.start();
             _state = CAP_RUNNING;
@@ -293,6 +326,14 @@ class VoiceCaptureEngine {
             var isFirst = !_segHasFirstChunk;
             _segHasFirstChunk = true;
             _sessionHasFirstChunk = true;
+            if (!_rateWinStarted) {
+                _rateWinStarted = true;
+                _rateWinMs = now;
+                _rateWinBytes = 0;
+            }
+            var cLen = chunk.size();
+            _segBytes += cLen;
+            _rateWinBytes += cLen;
             var relMs = now - _segStartMs;
             if (!ring.appendChunk(chunk, _rateKhz, _segId, _segEpoch, _tzOffsetMin, relMs, isFirst)) {
                 stopSession(VoiceProto.END_STORAGE_FULL);
@@ -309,7 +350,7 @@ class VoiceCaptureEngine {
                 VoiceProto.vlog("SV cap err=" + err);
                 if (err == (Capture.CAPTURE_ERR_BACKGROUNDED as Number)) {
                     // Temporary OS interruption: seal partial prefix, keep session active & interrupted, retry when active
-                    ring.flushSegmentTail(_rateKhz, _segId, _segEpoch, _tzOffsetMin, segElapsedMs(), true);
+                    ring.flushSegmentTail(_rateKhz, _segId, _segEpoch, _tzOffsetMin, honestSegDurationMs(segElapsedMs()), true);
                     _interrupted = true;
                     _state = CAP_INTERRUPTED;
                     _stateMs = now;
@@ -330,6 +371,27 @@ class VoiceCaptureEngine {
                 }
                 return false;
             }
+            // Sub-realtime byte-rate guard: catches firmware PCM under-run where chunks keep arriving at ~40-60% speed.
+            if (_segHasFirstChunk && _rateWinStarted && ((now - _rateWinMs) >= RATE_WINDOW_MS)) {
+                var winSec = (now - _rateWinMs) / 1000;
+                var minBytesPerSec = (nominalBytesPerSec() * RATE_MIN_PCT) / 100;
+                var expectedMin = winSec * minBytesPerSec;
+                if (_rateWinBytes < expectedMin) {
+                    _rateDegraded = true;
+                    VoiceProto.vlog("SV slow capture seg=" + _segId + " bytes=" + _rateWinBytes + " in " + winSec + "s");
+                    _rateWinMs = now;
+                    _rateWinBytes = 0;
+                    if (!_segRecoveryDone) {
+                        _segRecoveryDone = true;
+                        requestStopCapture();
+                        return false;
+                    }
+                } else {
+                    _rateDegraded = false;
+                    _rateWinMs = now;
+                    _rateWinBytes = 0;
+                }
+            }
             if ((now - _segStartMs) >= VoiceProto.SEG_DURATION_MS) {
                 requestStopCapture();
                 return false;
@@ -347,12 +409,15 @@ class VoiceCaptureEngine {
                         var isF = !_segHasFirstChunk;
                         _segHasFirstChunk = true;
                         _sessionHasFirstChunk = true;
+                        _segBytes += c.size();
                         ring.appendChunk(c, _rateKhz, _segId, _segEpoch, _tzOffsetMin, now - _segStartMs, isF);
                     }
                 }
                 var relEnd = now - _segStartMs;
-                var isPartial = _wantStopAll || _stalled || (relEnd < (VoiceProto.SEG_DURATION_MS - 5000));
-                ring.flushSegmentTail(_rateKhz, _segId, _segEpoch, _tzOffsetMin, relEnd, isPartial);
+                var reportMs = honestSegDurationMs(relEnd);
+                var shortAudio = (reportMs < relEnd);
+                var isPartial = _wantStopAll || _stalled || _rateDegraded || shortAudio || (relEnd < (VoiceProto.SEG_DURATION_MS - 5000));
+                ring.flushSegmentTail(_rateKhz, _segId, _segEpoch, _tzOffsetMin, reportMs, isPartial);
                 _segsCompleted++;
                 segJustSealed = true;
 
@@ -401,14 +466,28 @@ class VoiceCaptureEngine {
         _tzOffsetMin = tzOffsetMin;
         _segStartMs = System.getTimer();
         _lastChunkMs = _segStartMs;
+        _segBytes = 0;
+        _rateWinStarted = false;
+        _rateWinMs = 0;
+        _rateWinBytes = 0;
         _sessionHasFirstChunk = false;
         _segHasFirstChunk = false;
+        _segRecoveryDone = false;
         _stalled = false;
+        _rateDegraded = false;
         _interrupted = false;
         _wantStopAll = false;
         _stopEndReason = VoiceProto.END_NONE;
         _state = CAP_RUNNING;
         _cb.resetFlags();
+    }
+
+    (:debug)
+    public function testBackdateTimers(segDeltaMs as Number, winDeltaMs as Number) as Void {
+        _segStartMs -= segDeltaMs;
+        if (_rateWinStarted) {
+            _rateWinMs -= winDeltaMs;
+        }
     }
 
     (:debug)

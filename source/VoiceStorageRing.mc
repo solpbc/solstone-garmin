@@ -155,9 +155,7 @@ class VoiceStorageRing {
         if (_chunks.size() == 0) {
             return true;
         }
-        if (_stageRelMs == 0) {
-            _stageRelMs = relMs;
-        }
+        _stageRelMs = relMs;
         var extraFlags = VoiceProto.FLAG_SEG_END;
         if (isPartial) {
             extraFlags = extraFlags | VoiceProto.FLAG_SEG_PARTIAL;

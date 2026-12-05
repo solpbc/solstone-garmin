@@ -480,3 +480,103 @@ function testStaleFgCrashDrainAndHelloAutoLink(logger as Test.Logger) as Boolean
     logger.debug("Stale-FG crash-drain heartbeat guard, SLVS hello auto-link, and BG ACK pre-TX persistence verified");
     return true;
 }
+
+(:test)
+function testSubRealtimeCaptureDetectionAndHonestPartialSeal(logger as Test.Logger) as Boolean {
+    Storage.clearValues();
+    var ring = new VoiceStorageRing();
+    var eng = new VoiceCaptureEngine();
+    var decOpts = { :offset => 18, :endianness => Lang.ENDIAN_BIG };
+
+    // (a) Healthy 60s window (>= 70% of 3,600 B/s = 151,200 B): stays live and never stalls.
+    // Feed 216,000 B (27 x 8,000 B chunks across 4 ticks -> 3,600 B/s)
+    eng.testEnterRunning(10, -420);
+    var chunk8k = new [8000]b;
+    for (var i = 0; i < 27; i++) {
+        eng.testCallbacks().onData(chunk8k);
+        if ((i % 7) == 6) {
+            eng.tick(ring);
+        }
+    }
+    eng.tick(ring);
+    eng.testBackdateTimers(60000, 60000);
+    eng.tick(ring);
+    Test.assert(eng.hasLiveAudio());
+    Test.assert(!eng.isStalled());
+    Test.assert(!eng.isRateDegraded());
+    Test.assertEqual(eng.getState(), VoiceCaptureEngine.CAP_RUNNING);
+
+    // (b) Degraded 60s window (~50% realtime = 108,000 B in 60s < 151,200 B):
+    // sets isRateDegraded/isStalled, triggers clean stop+seal with FLAG_SEG_PARTIAL and honest relMs (~30s),
+    // and persists isRateDegraded across a trickle chunk.
+    Storage.clearValues();
+    var ring2 = new VoiceStorageRing();
+    var eng2 = new VoiceCaptureEngine();
+    eng2.testEnterRunning(11, -420);
+    // 13 x 8,000 B + 1 x 4,000 B = 108,000 B (exact 30,000 ms of 3,600 B/s audio in 60,000 ms wall time)
+    for (var j = 0; j < 13; j++) {
+        eng2.testCallbacks().onData(chunk8k);
+        if ((j % 7) == 6) {
+            eng2.tick(ring2);
+        }
+    }
+    eng2.testCallbacks().onData(new [4000]b);
+    eng2.tick(ring2);
+    eng2.testBackdateTimers(60000, 60000);
+    eng2.tick(ring2);
+    Test.assert(eng2.isRateDegraded());
+    Test.assert(eng2.isStalled());
+    Test.assert(!eng2.hasLiveAudio());
+    Test.assertEqual(eng2.getState(), VoiceCaptureEngine.CAP_STOPPING);
+
+    // Trickle chunk arriving while stopping must NOT clear _rateDegraded
+    eng2.testCallbacks().onData(new [512]b);
+    eng2.testCallbacks().onComplete();
+    Test.assert(eng2.tick(ring2));
+    Test.assert(eng2.isRateDegraded());
+    Test.assert(eng2.isStalled());
+
+    var lastSeq2 = ring2.headSeq() - 1;
+    Test.assert(lastSeq2 >= 0);
+    var closing2 = ring2.readSlab(lastSeq2) as ByteArray;
+    Test.assert((closing2[5] & VoiceProto.FLAG_SEG_END) != 0);
+    Test.assert((closing2[5] & VoiceProto.FLAG_SEG_PARTIAL) != 0);
+    var closingRelMs2 = closing2.decodeNumber(Lang.NUMBER_FORMAT_UINT32, decOpts).toNumber();
+    // 108,512 B / 3,600 B/s = 30,142 ms (not 60,000 ms!)
+    Test.assert(closingRelMs2 >= 29500 && closingRelMs2 <= 31500);
+
+    // (c) Short-at-seal check: 300s elapsed with ~75% audio bytes (806,000 B < 85% = 918,000 B)
+    // forces FLAG_SEG_PARTIAL and honest audio-derived relMs (~223,888 ms) even without firing the 60s window.
+    Storage.clearValues();
+    var ring3 = new VoiceStorageRing();
+    var eng3 = new VoiceCaptureEngine();
+    eng3.testEnterRunning(12, -420);
+    // 100 x 8,000 B (50 full slabs) + 1 x 6,000 B staged tail (< 8,192 B) = 806,000 B (~223,888 ms at 3,600 B/s)
+    for (var k = 0; k < 100; k++) {
+        eng3.testCallbacks().onData(chunk8k);
+        if ((k % 7) == 6) {
+            eng3.tick(ring3);
+        }
+    }
+    eng3.testCallbacks().onData(new [6000]b);
+    eng3.tick(ring3);
+    // Backdate ONLY _segStartMs by 300s (leaving _rateWinMs fresh) to exercise seal-time guard directly
+    eng3.testBackdateTimers(300000, 0);
+    eng3.tick(ring3);
+    Test.assertEqual(eng3.getState(), VoiceCaptureEngine.CAP_STOPPING);
+    eng3.testCallbacks().onComplete();
+    Test.assert(eng3.tick(ring3));
+
+    var lastSeq3 = ring3.headSeq() - 1;
+    Test.assert(lastSeq3 >= 0);
+    var closing3 = ring3.readSlab(lastSeq3) as ByteArray;
+    Test.assert((closing3[5] & VoiceProto.FLAG_SEG_END) != 0);
+    Test.assert((closing3[5] & VoiceProto.FLAG_SEG_PARTIAL) != 0);
+    var closingRelMs3 = closing3.decodeNumber(Lang.NUMBER_FORMAT_UINT32, decOpts).toNumber();
+    // 806,000 B / 3,600 B/s = 223,888 ms (not 300,000 ms!)
+    Test.assert(closingRelMs3 >= 223000 && closingRelMs3 <= 225000);
+
+    Storage.clearValues();
+    logger.debug("Sub-realtime byte-rate stall detection & honest partial seal verified (closing2=" + closingRelMs2 + "ms closing3=" + closingRelMs3 + "ms)");
+    return true;
+}

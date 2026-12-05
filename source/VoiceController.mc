@@ -324,9 +324,10 @@ class VoiceController {
         var started = _capture.startSession(nextSeg);
         if (started) {
             _ring.persistFgMeta(1, _capture.segId(), _capture.segEpoch());
-            // Keep 5-minute safety wake + doorbell armed during recording so a crash, reboot, or OS
-            // kill still triggers background drain and clears a stale complication once heartbeat ages out.
-            armBackgroundDrain();
+            // Keep the 5-minute background temporal wake disarmed during active Audio.Capture
+            // (configureForegroundBindings already deleted it) so the 64 KB background VM never
+            // competes with foreground capture and Storage writes. shutdown() arms background
+            // drain whenever waiting slabs remain after the app closes.
         } else {
             _sessionStartEpoch = 0;
             setTouchEnabled(true);
@@ -615,11 +616,12 @@ class VoiceController {
     public function shutdown() as Void {
         _timer.stop();
         var wasRec = _capture.isRecording();
-        var relMs = _capture.segElapsedMs();
+        var segMs = _capture.segElapsedMs();
         _capture.forceStopImmediate();
         _capture.tick(_ring);
         if (wasRec) {
-            _ring.flushSegmentTail(_capture.rateKhz(), _capture.segId(), _capture.segEpoch(), _capture.tzOffsetMin(), relMs, true);
+            var reportMs = _capture.honestSegDurationMs(segMs);
+            _ring.flushSegmentTail(_capture.rateKhz(), _capture.segId(), _capture.segEpoch(), _capture.tzOffsetMin(), reportMs, true);
             if (_lastEndReason == VoiceProto.END_NONE) {
                 recordEndReason(VoiceProto.END_USER_STOP);
             }
