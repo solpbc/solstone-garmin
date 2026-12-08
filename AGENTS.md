@@ -68,12 +68,20 @@ device-specific launch crashes:
    return in `< 0.5 ms`. Never call `Storage.*`, `Communications.*`,
    `Capture.*`, or heavy allocations inside `onData()`, `onComplete()`, or
    `onError()`.
-2. **Initialize `Audio.Capture` once per session:** Call
-   `Capture.initializeAudioCapture()` once with the tiny 3-method
+2. **Keep `Audio.Capture` continuous across 5-minute segments:** Call
+   `Capture.initializeAudioCapture()` once per session with the tiny 3-method
    `VoiceCaptureCallbacks` object (never a large controller/app object), always
-   passing `Audio.CHANNEL_MONO` and explicit `:windowSize => 2048`. Rotate
-   5-minute segments using only `Capture.stop()` -> settle -> `Capture.start()`
-   from the foreground `250 ms` master `Timer`.
+   passing `Audio.CHANNEL_MONO` and explicit `:windowSize => 2048`. Do not call
+   `Capture.stop()` or re-initialize `Audio.Capture` at 5-minute boundaries:
+   some Connect IQ 6 firmware resets `Capture.getState()` to
+   `CAPTURE_UNINITIALIZED` on `Capture.stop()`, forcing repeated native Ogg Opus
+   encoder initializations that exhaust OS memory over multi-hour sessions.
+   Instead, keep `Audio.Capture` running continuously and let `VoiceOggSplitter`
+   emit standalone, zero-based, EOS-terminated RFC 7845 Ogg Opus segments at Ogg
+   page boundaries using O(log L) GF(2) CRC-32 header rebasing. Reserve
+   `Capture.stop()` plus a settled 1,000 ms re-init for the first stall or
+   sub-realtime recovery attempt, and stop cleanly with `END_MIC_ERROR` on a
+   second consecutive degraded window rather than looping re-inits.
 3. **Strict half-duplex BLE messaging:** Never let watch and phone transmit at
    the same time. Keep strictly one `Communications.transmit(slab, {}, new
    Listener(weakRef, gen))` in flight (always pass `{}` options, never `null`,
@@ -93,10 +101,14 @@ device-specific launch crashes:
      still guards on `isFgHeartbeatAlive()` / `FG_STALE_SEC = 300 s` whenever
      woken externally).
    - Never call per-slab `Storage.deleteValue()` during continuous turnover
-     (tombstones cause multi-second flash compaction freezes). Compact via
-     `Storage.clearValues()` only when `pendingCount() == 0` (periodically
-     after `>= 120` slabs, respecting a `>= 35 s` post-BG-wake guard, on idle
-     start reclaim, or on write-error recovery), immediately rewriting metadata.
+     (tombstones cause multi-second flash compaction freezes) and never perform
+     `Storage` writes or `Storage.clearValues()` inside `onPhoneMessage()`. Keep
+     `onPhoneMessage()` strictly RAM-only, and run periodic
+     `Storage.clearValues()` compaction (`>= 120` slabs, `>= 35 s` post-BG-wake
+     guard) strictly from the foreground `250 ms` master `Timer` when
+     `_tx.isIdle()` and `pendingCount() == 0` (otherwise `Storage.clearValues()`
+     runs only when `pendingCount() == 0` on idle start reclaim or write-error
+     recovery), immediately rewriting metadata.
 5. **Keep the 64 KB `(:background)` VM tiny and timer-free:** `VoiceApp` must
    allocate zero foreground objects in `initialize()` or `onStart()`; bridge
    foreground creation through `(:typecheck(disableBackgroundCheck))` module

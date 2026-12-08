@@ -1,16 +1,15 @@
 # solstone-garmin
 
-The [solstone](https://solstone.app) app for Garmin watches, built to take in
-voice sessions you start on your wrist so they go into your journal once
-companion support lands in the solstone app on your phone. When your phone is
-out of reach, audio stays on your watch until it reconnects.
+The [solstone](https://solstone.app) app for Garmin watches, built for voice
+sessions you start on your wrist so they move through the solstone app on your
+phone into your journal. When your phone is out of reach, audio stays on your
+watch until it reconnects.
 
 ## Status
 
-Early public open-source release (Connect IQ API level 6.0.3+, SDK 9.3.0).
-The watch app builds cleanly with zero warnings across all 23 watches declared
-in `manifest.xml`. End-to-end hardware validation of the `SLV3` build with the
-phone companion and Connect IQ Store submission are in progress.
+Published on the Garmin Connect IQ Store (Connect IQ API level 6.0.3+, SDK
+9.3.0), targeting all 23 watches declared in `manifest.xml`. Works with the
+solstone app on Android; iPhone companion support is in progress.
 
 ## How it works
 
@@ -30,9 +29,8 @@ phone companion and Connect IQ Store submission are in progress.
 ## Privacy
 
 - Audio stays on your watch until it moves over Bluetooth through Garmin Connect
-  on your phone. Once phone companion integration is ready, it moves from Garmin
-  Connect to the solstone app on your phone, and from there into your journal on
-  a device you own.
+  to the solstone app on your phone, and from there into your journal on a
+  device you own.
 - The watch holds no journal credentials and makes no direct connection to any
   sol pbc server or to the internet.
 - The app declares only the three Connect IQ permissions it uses:
@@ -62,15 +60,16 @@ source/
   SunArc.mc             sun-arc and night-constellation sky renderer
   VoiceApp.mc           minimal AppBase shell (keeps 64 KB background VM lean)
   VoiceBgService.mc     isolated 64 KB background ServiceDelegate burst drainer
-  VoiceCaptureEngine.mc ISR-minimal audio callbacks and 5-minute segment loop
+  VoiceCaptureEngine.mc ISR-minimal audio callbacks and continuous 5-minute capture loop
   VoiceController.mc    foreground master timer, session lifecycle, display gating
   VoiceFace.mc          first-screen and details face layout
+  VoiceOggSplitter.mc   streaming Ogg Opus page-boundary splitter with CRC-32 rebasing
   VoiceProtocol.mc      SLV3/SLVS binary framing, tag16, SPSC metadata keys
   VoiceStorageRing.mc   single-writer integer-keyed ring with empty-window compaction
   VoiceTransport.mc     strict half-duplex burst-and-ACK Bluetooth transport
   VoiceView.mc          snapshot-to-face adapter, 3s double-SELECT stop guard, BACK-to-details
   VoiceUnitTests.mc     Connect IQ Run No Evil unit test suite (--unit-test only)
-resources*/             app name ("solstone") and resolution-matched launcher SVGs
+resources*/             watch strings ("solstone") and resolution-matched launcher icons (SVGs and MIP PNGs)
 docs/protocol.md        SLV3/SLVS binary wire format and half-duplex flow
 scripts/                formatting/SPDX/permission checks and simulator test runner
 ```
