@@ -117,6 +117,10 @@ class VoiceStorageRing {
     }
 
     // Stage an audio chunk outside onData() (called strictly from the 250ms master Timer)
+    public function hasStagedAudio() as Boolean {
+        return _chunks.size() > 0;
+    }
+
     public function appendChunk(
         chunk as ByteArray,
         rateKhz as Number,
@@ -142,6 +146,40 @@ class VoiceStorageRing {
             return commitStagedSlab(rateKhz, segId, segEpoch, tzOffsetMin, 0);
         }
         return true;
+    }
+
+    // Append the closing bytes of an Ogg EOS page and seal FLAG_SEG_END in one guaranteed non-empty slab
+    // (splitting out any overflow prefix first so the closing slab stays bounded <= SLAB_TARGET_BYTES).
+    public function appendFinalSegmentChunk(
+        chunk as ByteArray,
+        rateKhz as Number,
+        segId as Number,
+        segEpoch as Number,
+        tzOffsetMin as Number,
+        relMs as Number,
+        isSegStart as Boolean,
+        reportMs as Number,
+        isPartial as Boolean
+    ) as Boolean {
+        if (_storageFull) {
+            return false;
+        }
+        if (_chunks.size() > 0 && (_chunkBytes + chunk.size()) > VoiceProto.SLAB_TARGET_BYTES) {
+            if (!commitStagedSlab(rateKhz, segId, segEpoch, tzOffsetMin, 0)) {
+                return false;
+            }
+        }
+        if (chunk.size() > 0) {
+            if (_chunks.size() == 0) {
+                _stageSegStart = isSegStart;
+                _stageRelMs = relMs;
+            } else if (isSegStart) {
+                _stageSegStart = true;
+            }
+            _chunks.add(chunk);
+            _chunkBytes += chunk.size();
+        }
+        return flushSegmentTail(rateKhz, segId, segEpoch, tzOffsetMin, reportMs, isPartial);
     }
 
     public function flushSegmentTail(

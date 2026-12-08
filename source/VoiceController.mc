@@ -40,6 +40,8 @@ class VoiceController {
     private var _tzLat100 as Number = VoiceProto.TZ_UNSET;
     private var _tzLon100 as Number = VoiceProto.TZ_UNSET;
     private var _statusEncOpts as { :offset as Number, :endianness as Lang.Endian };
+    private var _sessionMetaDirty as Boolean = false;
+    private var _fgMetaDirty as Boolean = false;
 
     public function initialize(launchBlockReason as Number) {
         _launchBlockReason = launchBlockReason;
@@ -357,6 +359,7 @@ class VoiceController {
         setTouchEnabled(true);
         recordEndReason(reason);
         _ring.persistFgMeta(0, _capture.segId(), _capture.segEpoch());
+        _fgMetaDirty = false;
         syncFaceState();
         persistHealthAndQueueStatus();
         requestUiRefresh();
@@ -397,6 +400,7 @@ class VoiceController {
             _tzLon100
         ] as Array<Number>;
         VoiceProto.writeIntArray(VoiceProto.K_SESSION_META, sm);
+        _sessionMetaDirty = false;
     }
 
     private function configureForegroundBindings() as Void {
@@ -440,40 +444,31 @@ class VoiceController {
         } catch (_) {}
     }
 
+    // Strictly RAM-only inside BLE PhoneAppMessage callback: ZERO Storage I/O and ZERO Storage.clearValues() here.
     public function onPhoneMessage(msg as Communications.PhoneAppMessage) as Void {
         if (_tx.onPhoneMessage(msg, _ring)) {
             var ver = _tx.lastPhoneProtoVer();
             var ackEp = _tx.lastAckEpoch();
             var tzLat = _tx.lastTzLat100();
             var tzLon = _tx.lastTzLon100();
-            var sessionDirty = false;
             if (ver >= 0 && ver != _phoneProtoVer) {
                 _phoneProtoVer = ver;
-                sessionDirty = true;
+                _sessionMetaDirty = true;
             }
             if (ackEp > _lastPhoneAckEpoch) {
                 _lastPhoneAckEpoch = ackEp;
-                sessionDirty = true;
+                _sessionMetaDirty = true;
             }
             if (tzLat != VoiceProto.TZ_UNSET && (tzLat != _tzLat100 || tzLon != _tzLon100)) {
                 _tzLat100 = tzLat;
                 _tzLon100 = tzLon;
-                sessionDirty = true;
+                _sessionMetaDirty = true;
             }
             if (_phoneEverAcked == 0 && ackEp > 0) {
                 _phoneEverAcked = 1;
-                sessionDirty = true;
+                _sessionMetaDirty = true;
             }
-            if (sessionDirty) {
-                persistSessionMeta();
-            }
-            var fgActive = _capture.isRecording() ? 1 : 0;
-            if (_ring.pendingCount() == 0 && _ring.needsCompaction()) {
-                _ring.maybeCompactIfEmpty(fgActive, _capture.segId(), _capture.segEpoch());
-            } else {
-                _ring.persistFgMeta(fgActive, _capture.segId(), _capture.segEpoch());
-            }
-            syncFaceState();
+            _fgMetaDirty = true;
             requestUiRefresh();
         }
     }
@@ -551,23 +546,36 @@ class VoiceController {
         }
         syncFaceState();
 
+        // Strictly off-callback compaction: only on the 250ms master timer when BLE transport is idle and ring is empty
+        if (_tx.isIdle() && _ring.pendingCount() == 0 && _ring.needsCompaction()) {
+            if (_sessionMetaDirty) {
+                persistSessionMeta();
+            }
+            _ring.maybeCompactIfEmpty(_capture.isRecording() ? 1 : 0, _capture.segId(), _capture.segEpoch());
+            if (!_ring.needsCompaction()) {
+                _fgMetaDirty = false;
+            }
+        }
+
         // Batch into K=8 bursts while recording; flush down to 0 on segment seal, stop, or compaction
         var batchOnly = _capture.isRecording() && !segSealed && !_ring.needsCompaction();
         _tx.tick(_ring, batchOnly);
 
         _uiTick++;
-        if (segSealed || (_uiTick % 40 == 0)) {
-            _ring.maybeCompactIfEmpty(_capture.isRecording() ? 1 : 0, _capture.segId(), _capture.segEpoch());
-            if (segSealed) {
-                if (_capture.isRecording()) {
-                    _ring.persistFgMeta(1, _capture.segId(), _capture.segEpoch());
-                }
-                persistHealthAndQueueStatus();
+        if (segSealed) {
+            if (_sessionMetaDirty) {
+                persistSessionMeta();
             }
+            if (_capture.isRecording()) {
+                _ring.persistFgMeta(1, _capture.segId(), _capture.segEpoch());
+                _fgMetaDirty = false;
+            }
+            persistHealthAndQueueStatus();
         }
-        // Keep K_FG_META[6] heartbeat fresh every 60s while recording (well under glance 120s & BG 300s staleness)
-        if (_capture.isRecording() && (_uiTick % 240 == 0)) {
-            _ring.persistFgMeta(1, _capture.segId(), _capture.segEpoch());
+        // Keep K_FG_META[6] heartbeat fresh every 60s while recording (or flush dirty ACK cursor when idle)
+        if ((_uiTick % 240 == 0) && (_capture.isRecording() || _fgMetaDirty)) {
+            _ring.persistFgMeta(_capture.isRecording() ? 1 : 0, _capture.segId(), _capture.segEpoch());
+            _fgMetaDirty = false;
         }
 
         if (_highPower && (_uiTick % 4 == 0)) {
@@ -626,10 +634,14 @@ class VoiceController {
                 recordEndReason(VoiceProto.END_USER_STOP);
             }
         }
+        if (_sessionMetaDirty) {
+            persistSessionMeta();
+        }
         _sessionStartEpoch = 0;
         _stopping = false;
         setTouchEnabled(true);
         _ring.persistFgMeta(0, _capture.segId(), _capture.segEpoch());
+        _fgMetaDirty = false;
         syncFaceState();
         persistHealthAndQueueStatus();
 

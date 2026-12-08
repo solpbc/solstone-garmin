@@ -546,12 +546,13 @@ function testSubRealtimeCaptureDetectionAndHonestPartialSeal(logger as Test.Logg
     Test.assert(closingRelMs2 >= 29500 && closingRelMs2 <= 31500);
 
     // (c) Short-at-seal check: 300s elapsed with ~75% audio bytes (806,000 B < 85% = 918,000 B)
-    // forces FLAG_SEG_PARTIAL and honest audio-derived relMs (~223,888 ms) even without firing the 60s window.
+    // soft-rotates cleanly in CAP_RUNNING with FLAG_SEG_PARTIAL and honest audio-derived relMs (~223,888 ms)
+    // without calling Capture.stop() or re-initializing Audio.Capture.
     Storage.clearValues();
     var ring3 = new VoiceStorageRing();
     var eng3 = new VoiceCaptureEngine();
     eng3.testEnterRunning(12, -420);
-    // 100 x 8,000 B (50 full slabs) + 1 x 6,000 B staged tail (< 8,192 B) = 806,000 B (~223,888 ms at 3,600 B/s)
+    // 100 x 8,000 B (97 full slabs) + 1 x 6,000 B staged tail (< 8,192 B) = 806,000 B (~223,888 ms at 3,600 B/s)
     for (var k = 0; k < 100; k++) {
         eng3.testCallbacks().onData(chunk8k);
         if ((k % 7) == 6) {
@@ -562,10 +563,11 @@ function testSubRealtimeCaptureDetectionAndHonestPartialSeal(logger as Test.Logg
     eng3.tick(ring3);
     // Backdate ONLY _segStartMs by 300s (leaving _rateWinMs fresh) to exercise seal-time guard directly
     eng3.testBackdateTimers(300000, 0);
-    eng3.tick(ring3);
-    Test.assertEqual(eng3.getState(), VoiceCaptureEngine.CAP_STOPPING);
-    eng3.testCallbacks().onComplete();
     Test.assert(eng3.tick(ring3));
+    Test.assertEqual(eng3.getState(), VoiceCaptureEngine.CAP_RUNNING);
+    Test.assertEqual(eng3.segId(), 13);
+    Test.assertEqual(eng3.segsCompleted(), 1);
+    Test.assertEqual(eng3.reinitCount(), 0);
 
     var lastSeq3 = ring3.headSeq() - 1;
     Test.assert(lastSeq3 >= 0);
@@ -578,5 +580,378 @@ function testSubRealtimeCaptureDetectionAndHonestPartialSeal(logger as Test.Logg
 
     Storage.clearValues();
     logger.debug("Sub-realtime byte-rate stall detection & honest partial seal verified (closing2=" + closingRelMs2 + "ms closing3=" + closingRelMs3 + "ms)");
+    return true;
+}
+
+(:test)
+function testContinuousSoftRotationAndSafetyValve(logger as Test.Logger) as Boolean {
+    Storage.clearValues();
+    var ring = new VoiceStorageRing();
+    var eng = new VoiceCaptureEngine();
+    var decOpts = { :offset => 6, :endianness => Lang.ENDIAN_BIG };
+    var relOpts = { :offset => 18, :endianness => Lang.ENDIAN_BIG };
+    var chunk8k = new [8000]b;
+
+    // 1. Healthy 5-minute soft-rotation: stays CAP_RUNNING with 0 re-inits, emits non-partial FLAG_SEG_END,
+    // increments segId 20 -> 21, and stamps FLAG_SEG_START on the first slab of seg 21.
+    eng.testEnterRunning(20, -420);
+    for (var i = 0; i < 135; i++) {
+        eng.testCallbacks().onData(chunk8k);
+        if ((i % 7) == 6) {
+            eng.tick(ring);
+            if (ring.pendingCount() >= 8) {
+                ring.onAckConfirmed(ring.headSeq() - 1);
+            }
+        }
+    }
+    eng.tick(ring);
+    Test.assert(ring.hasStagedAudio());
+    eng.testBackdateTimers(300000, 0);
+    Test.assert(eng.tick(ring));
+    Test.assertEqual(eng.getState(), VoiceCaptureEngine.CAP_RUNNING);
+    Test.assertEqual(eng.segId(), 21);
+    Test.assertEqual(eng.segsCompleted(), 1);
+    Test.assertEqual(eng.reinitCount(), 0);
+    Test.assert(eng.hasLiveAudio());
+
+    var sealSeq = ring.headSeq() - 1;
+    var sealSlab = ring.readSlab(sealSeq) as ByteArray;
+    Test.assertEqual(sealSlab.decodeNumber(Lang.NUMBER_FORMAT_UINT16, decOpts).toNumber(), 20);
+    Test.assert((sealSlab[5] & VoiceProto.FLAG_SEG_END) != 0);
+    Test.assert((sealSlab[5] & VoiceProto.FLAG_SEG_PARTIAL) == 0);
+    var sealRelMs = sealSlab.decodeNumber(Lang.NUMBER_FORMAT_UINT32, relOpts).toNumber();
+    Test.assert(sealRelMs >= 299000 && sealRelMs <= 305000);
+
+    // Next audio chunks open seg 21 with FLAG_SEG_START
+    eng.testCallbacks().onData(chunk8k);
+    eng.testCallbacks().onData(new [1000]b);
+    eng.tick(ring);
+    var seg21Slab = ring.readSlab(sealSeq + 1) as ByteArray;
+    Test.assertEqual(seg21Slab.decodeNumber(Lang.NUMBER_FORMAT_UINT16, decOpts).toNumber(), 21);
+    Test.assert((seg21Slab[5] & VoiceProto.FLAG_SEG_START) != 0);
+
+    // 2. Two-stage safety valve: 1st degraded window attempts settled re-init (CAP_STOPPING -> CAP_SETTLING),
+    // 2nd consecutive degraded window stops cleanly with END_MIC_ERROR (-> CAP_IDLE).
+    Storage.clearValues();
+    var ring2 = new VoiceStorageRing();
+    var eng2 = new VoiceCaptureEngine();
+    eng2.testEnterRunning(30, -420);
+    eng2.testCallbacks().onData(new [20000]b);
+    eng2.tick(ring2);
+    eng2.testBackdateTimers(60000, 60000);
+    eng2.tick(ring2);
+    Test.assertEqual(eng2.degradedStreak(), 1);
+    Test.assertEqual(eng2.getState(), VoiceCaptureEngine.CAP_STOPPING);
+    eng2.testCallbacks().onComplete();
+    Test.assert(eng2.tick(ring2));
+    Test.assertEqual(eng2.getState(), VoiceCaptureEngine.CAP_SETTLING);
+
+    eng2.testReenterRunningPreservingStreak(31, -420);
+    eng2.testCallbacks().onData(new [20000]b);
+    eng2.tick(ring2);
+    eng2.testBackdateTimers(60000, 60000);
+    eng2.tick(ring2);
+    Test.assertEqual(eng2.degradedStreak(), 2);
+    Test.assertEqual(eng2.stopEndReason(), VoiceProto.END_MIC_ERROR);
+    Test.assertEqual(eng2.getState(), VoiceCaptureEngine.CAP_STOPPING);
+    eng2.testCallbacks().onComplete();
+    Test.assert(eng2.tick(ring2));
+    Test.assert(!eng2.isRecording());
+    Test.assertEqual(eng2.getState(), VoiceCaptureEngine.CAP_IDLE);
+
+    Storage.clearValues();
+    logger.debug("Continuous soft-rotation (0 re-inits) and 2-stage safety valve verified");
+    return true;
+}
+
+(:debug)
+function testOggCrcFull(page as ByteArray, startOff as Number, pageLen as Number) as Number {
+    var crc = 0;
+    for (var i = 0; i < pageLen; i++) {
+        var b = (i >= 22 && i <= 25) ? 0 : (page[startOff + i] & 0xFF);
+        crc = crc ^ (b << 24);
+        for (var bit = 0; bit < 8; bit++) {
+            var neg = (crc < 0);
+            crc = crc << 1;
+            if (neg) {
+                crc = crc ^ 0x04C11DB7;
+            }
+        }
+    }
+    return crc;
+}
+
+(:debug)
+function testBuildSyntheticOggPage(htype as Number, gran as Long, serial as Number, seq as Number, payload as ByteArray) as ByteArray {
+    var plen = payload.size();
+    var nseg = (plen / 255) + 1;
+    var page = new [27 + nseg + plen]b;
+    page[0] = 0x4F; // 'O'
+    page[1] = 0x67; // 'g'
+    page[2] = 0x67; // 'g'
+    page[3] = 0x53; // 'S'
+    page[4] = 0x00;
+    page[5] = htype & 0xFF;
+    for (var g = 0; g < 8; g++) {
+        page[6 + g] = ((gran >> (g * 8)) & 0xFFl).toNumber();
+    }
+    for (var s = 0; s < 4; s++) {
+        page[14 + s] = (serial >> (s * 8)) & 0xFF;
+        page[18 + s] = (seq >> (s * 8)) & 0xFF;
+    }
+    page[26] = nseg & 0xFF;
+    var rem = plen;
+    for (var l = 0; l < nseg; l++) {
+        if (rem >= 255) {
+            page[27 + l] = 255;
+            rem -= 255;
+        } else {
+            page[27 + l] = rem;
+            rem = 0;
+        }
+    }
+    for (var p = 0; p < plen; p++) {
+        page[27 + nseg + p] = payload[p];
+    }
+    var crc = testOggCrcFull(page, 0, page.size());
+    for (var c = 0; c < 4; c++) {
+        page[22 + c] = (crc >> (c * 8)) & 0xFF;
+    }
+    return page;
+}
+
+(:debug)
+function testReassembleSegFromRing(ring as VoiceStorageRing, targetSegId as Number) as Dictionary {
+    var segOpts = { :offset => 6, :endianness => Lang.ENDIAN_BIG };
+    var out = new [0]b;
+    var sawStart = false;
+    var sawEnd = false;
+    var count = 0;
+    var head = ring.headSeq();
+    for (var seq = 0; seq < head; seq++) {
+        var slab = ring.readSlab(seq);
+        if (slab == null) {
+            continue;
+        }
+        var sid = slab.decodeNumber(Lang.NUMBER_FORMAT_UINT16, segOpts).toNumber();
+        if (sid != targetSegId) {
+            continue;
+        }
+        if (count == 0) {
+            sawStart = ((slab[5] & VoiceProto.FLAG_SEG_START) != 0);
+        }
+        sawEnd = ((slab[5] & VoiceProto.FLAG_SEG_END) != 0);
+        out.addAll(slab.slice(VoiceProto.HDR_SIZE, slab.size()));
+        count++;
+    }
+    return { "bytes" => out, "start" => sawStart, "end" => sawEnd, "count" => count };
+}
+
+(:debug)
+function testVerifyStandaloneOgg(blob as ByteArray, expectMinPages as Number, expectEos as Boolean, expectFirstAudioGran as Long) as Number {
+    var pos = 0;
+    var len = blob.size();
+    var pageIdx = 0;
+    var lastHtype = 0;
+    while (pos < len) {
+        Test.assert((pos + 27) <= len);
+        Test.assertEqual(blob[pos], 0x4F);
+        Test.assertEqual(blob[pos + 1], 0x67);
+        Test.assertEqual(blob[pos + 2], 0x67);
+        Test.assertEqual(blob[pos + 3], 0x53);
+        Test.assertEqual(blob[pos + 4], 0x00);
+
+        var htype = blob[pos + 5] & 0xFF;
+        var gran = 0l;
+        for (var g = 7; g >= 0; g--) {
+            gran = (gran << 8) | ((blob[pos + 6 + g] & 0xFF).toLong());
+        }
+        var pSeq = (blob[pos + 18] & 0xFF) |
+                   ((blob[pos + 19] & 0xFF) << 8) |
+                   ((blob[pos + 20] & 0xFF) << 16) |
+                   ((blob[pos + 21] & 0xFF) << 24);
+        var storedCrc = (blob[pos + 22] & 0xFF) |
+                        ((blob[pos + 23] & 0xFF) << 8) |
+                        ((blob[pos + 24] & 0xFF) << 16) |
+                        ((blob[pos + 25] & 0xFF) << 24);
+        var nseg = blob[pos + 26] & 0xFF;
+        var bodyLen = 0;
+        for (var l = 0; l < nseg; l++) {
+            bodyLen += blob[pos + 27 + l] & 0xFF;
+        }
+        var pageLen = 27 + nseg + bodyLen;
+        Test.assert((pos + pageLen) <= len);
+
+        var calcCrc = testOggCrcFull(blob, pos, pageLen);
+        Test.assertEqual(storedCrc, calcCrc);
+        Test.assertEqual(pSeq, pageIdx);
+        if (pageIdx == 0) {
+            Test.assert((htype & 0x02) != 0); // BOS OpusHead
+            Test.assertEqual(gran, 0l);
+            Test.assertEqual(blob[pos + 27 + nseg], 0x4F); // 'O'
+            Test.assertEqual(blob[pos + 27 + nseg + 1], 0x70); // 'p'
+        } else if (pageIdx == 1) {
+            Test.assertEqual(htype, 0); // OpusTags
+            Test.assertEqual(gran, 0l);
+        } else if (pageIdx == 2) {
+            Test.assertEqual(gran, expectFirstAudioGran);
+        }
+
+        lastHtype = htype;
+        pos += pageLen;
+        pageIdx++;
+    }
+    Test.assertEqual(pos, len);
+    Test.assert(pageIdx >= expectMinPages);
+    if (expectEos) {
+        Test.assert((lastHtype & 0x04) != 0);
+    }
+    return pageIdx;
+}
+
+(:test)
+function testOggSplitterBitExactCrcAndRebase(logger as Test.Logger) as Boolean {
+    Storage.clearValues();
+    var ring = new VoiceStorageRing();
+    var eng = new VoiceCaptureEngine();
+    eng.testEnterRunning(40, -420);
+
+    // Build RFC 7845 OpusHead (19B) + OpusTags (16B) + audio pages with >20h 64-bit granule offset (> 2^31!)
+    var opusHead = [0x4F, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64, 1, 1, 0x38, 0x01, 0x80, 0x3E, 0, 0, 0, 0, 0]b;
+    var opusTags = [0x4F, 0x70, 0x75, 0x73, 0x54, 0x61, 0x67, 0x73, 4, 0, 0, 0, 0x74, 0x65, 0x73, 0x74]b;
+    var serial = 0x12345678;
+
+    var p0 = testBuildSyntheticOggPage(0x02, 0l, serial, 0, opusHead);
+    var p1 = testBuildSyntheticOggPage(0x00, 0l, serial, 1, opusTags);
+
+    // 400B audio payloads with deterministic bytes
+    var audA = new [400]b;
+    var audB = new [420]b;
+    var audC = new [450]b;
+    var audD = new [380]b;
+    for (var i = 0; i < 380; i++) {
+        audA[i] = (i * 3 + 1) & 0xFF;
+        audB[i] = (i * 5 + 2) & 0xFF;
+        audC[i] = (i * 7 + 3) & 0xFF;
+        audD[i] = (i * 11 + 4) & 0xFF;
+    }
+
+    // 20-hour 64-bit granule base (3,456,000,000 > 2^31) to prove zero 32-bit overflow across 20h+ runs!
+    var gran20h = 3456000000l;
+    var p2 = testBuildSyntheticOggPage(0x00, 48000l, serial, 2, audA);
+    var p3 = testBuildSyntheticOggPage(0x00, gran20h, serial, 3, audB);
+    var p4 = testBuildSyntheticOggPage(0x00, gran20h + 48000l, serial, 4, audC);
+    var p5 = testBuildSyntheticOggPage(0x00, gran20h + 96000l, serial, 5, audD);
+    var p6 = testBuildSyntheticOggPage(0x00, gran20h + 144000l, serial, 6, audA);
+
+    // Feed p0 + p1 + p2 split across awkward mid-header / mid-lacing boundaries (17B, 19B, rest)
+    var stream1 = new [0]b;
+    stream1.addAll(p0);
+    stream1.addAll(p1);
+    stream1.addAll(p2);
+    eng.testCallbacks().onData(stream1.slice(0, 17));
+    eng.testCallbacks().onData(stream1.slice(17, 36));
+    eng.testCallbacks().onData(stream1.slice(36, 80));
+    eng.testCallbacks().onData(stream1.slice(80, stream1.size()));
+    Test.assert(!eng.tick(ring));
+    Test.assert(eng.testOggSplitter().isActive());
+    Test.assert(eng.testOggSplitter().isHeaderReady());
+
+    // Trigger 5-minute soft-rotation #1: p3 closes seg 40 with EOS, and p4 starts seg 41 with rebased gran=48000!
+    eng.testBackdateTimers(300000, 0);
+    var stream2 = new [0]b;
+    stream2.addAll(p3);
+    stream2.addAll(p4);
+    eng.testCallbacks().onData(stream2.slice(0, 31)); // straddles p3 header+lacing
+    eng.testCallbacks().onData(stream2.slice(31, stream2.size()));
+    Test.assert(eng.tick(ring));
+    Test.assertEqual(eng.segId(), 41);
+    Test.assertEqual(eng.segsCompleted(), 1);
+    Test.assertEqual(eng.reinitCount(), 0);
+    Test.assert(eng.testOggSplitter().isRebasing());
+
+    // Trigger 5-minute soft-rotation #2: p5 closes seg 41 with EOS (rebased gran=96000, seq=3)
+    eng.testBackdateTimers(300000, 0);
+    eng.testCallbacks().onData(p5);
+    Test.assert(eng.tick(ring));
+    Test.assertEqual(eng.segId(), 42);
+    Test.assertEqual(eng.segsCompleted(), 2);
+    Test.assert(eng.testOggSplitter().isPendingHeaderEmit());
+
+    // Feed p6 into seg 42, then user-stop cleanly (CAP_STOPPING + onComplete) -> seg 42 seals with rebased gran=48000
+    eng.testCallbacks().onData(p6);
+    eng.tick(ring);
+    Test.assert(!eng.testOggSplitter().isPendingHeaderEmit());
+    eng.stopSession(VoiceProto.END_USER_STOP);
+    eng.testCallbacks().onComplete();
+    Test.assert(eng.tick(ring));
+    Test.assert(!eng.isRecording());
+    Test.assertEqual(eng.segsCompleted(), 3);
+
+    // Verify all 3 reassembled segments are standalone RFC 7845 Ogg Opus files with bit-exact CRC-32!
+    var r40 = testReassembleSegFromRing(ring, 40);
+    Test.assert(r40["start"] as Boolean);
+    Test.assert(r40["end"] as Boolean);
+    var n40 = testVerifyStandaloneOgg(r40["bytes"] as ByteArray, 4, true, 48000l);
+
+    var r41 = testReassembleSegFromRing(ring, 41);
+    Test.assert(r41["start"] as Boolean);
+    Test.assert(r41["end"] as Boolean);
+    var n41 = testVerifyStandaloneOgg(r41["bytes"] as ByteArray, 4, true, 48000l);
+
+    var r42 = testReassembleSegFromRing(ring, 42);
+    Test.assert(r42["start"] as Boolean);
+    Test.assert(r42["end"] as Boolean);
+    var n42 = testVerifyStandaloneOgg(r42["bytes"] as ByteArray, 3, false, 48000l);
+
+    // Verify stopping IMMEDIATELY after a soft-rotation (before any audio of the next seg arrives)
+    // emits ZERO header-only empty segments!
+    Storage.clearValues();
+    var ringEmpty = new VoiceStorageRing();
+    var engEmpty = new VoiceCaptureEngine();
+    engEmpty.testEnterRunning(50, -420);
+    engEmpty.testCallbacks().onData(stream1);
+    engEmpty.tick(ringEmpty);
+    engEmpty.testBackdateTimers(300000, 0);
+    engEmpty.testCallbacks().onData(p3);
+    Test.assert(engEmpty.tick(ringEmpty));
+    Test.assertEqual(engEmpty.segId(), 51);
+    Test.assert(engEmpty.testOggSplitter().isPendingHeaderEmit());
+    engEmpty.stopSession(VoiceProto.END_USER_STOP);
+    engEmpty.testCallbacks().onComplete();
+    Test.assert(!engEmpty.tick(ringEmpty)); // no empty seg 51 sealed!
+    var r51 = testReassembleSegFromRing(ringEmpty, 51);
+    Test.assertEqual(r51["count"] as Number, 0);
+
+    // Verify 5s forced soft-rotation mid-page drops only the interrupted tail and still starts the
+    // rotated segment cleanly at byte 0 with BOS OpusHead + OpusTags + next valid Ogg page!
+    Storage.clearValues();
+    var ringMid = new VoiceStorageRing();
+    var engMid = new VoiceCaptureEngine();
+    engMid.testEnterRunning(60, -420);
+    engMid.testCallbacks().onData(stream1);
+    engMid.tick(ringMid);
+    // Feed first half of p3 (leaving splitter mid-page in OGG_BODY), then hit 305s forced fallback
+    engMid.testCallbacks().onData(p3.slice(0, 120));
+    engMid.tick(ringMid);
+    engMid.testBackdateTimers(305500, 0);
+    Test.assert(engMid.tick(ringMid));
+    Test.assertEqual(engMid.segId(), 61);
+    // Feed remaining tail of p3 + p4 -> seg 61 must drop p3 tail and start cleanly with OpusHead + p4!
+    var tailAndNext = new [0]b;
+    tailAndNext.addAll(p3.slice(120, p3.size()));
+    tailAndNext.addAll(p4);
+    engMid.testCallbacks().onData(tailAndNext);
+    engMid.tick(ringMid);
+    engMid.stopSession(VoiceProto.END_USER_STOP);
+    engMid.testCallbacks().onComplete();
+    Test.assert(engMid.tick(ringMid));
+    var r61 = testReassembleSegFromRing(ringMid, 61);
+    Test.assert(r61["start"] as Boolean);
+    Test.assert(r61["end"] as Boolean);
+    testVerifyStandaloneOgg(r61["bytes"] as ByteArray, 3, false, 48000l);
+
+    Storage.clearValues();
+    logger.debug("Ogg Opus page-boundary splitter & GF(2) CRC-32 rebase verified (pages=" + n40 + "/" + n41 + "/" + n42 + ", 20h Long granule, 0 empty tails, mid-page fallback clean)");
     return true;
 }
