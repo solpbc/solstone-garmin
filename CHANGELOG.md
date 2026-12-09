@@ -9,6 +9,7 @@ all notable changes to `solstone-garmin` are documented in this file.
 - long voice sessions could stop unexpectedly on some watches; audio now stays continuous instead of restarting every few minutes.
 - watch storage cleanup no longer interrupts Bluetooth delivery to your phone.
 - when the microphone keeps slowing down, the session stops cleanly with a notice instead of retrying in a loop.
+- on round watches, longer notes on the details screen during a running session could lose their last words; the full note now fits.
 
 ## [1.1] - 2026-12-05
 

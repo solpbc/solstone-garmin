@@ -407,10 +407,10 @@ module FaceDraw {
         var h = dc.getHeight();
         var rect = Face.isRect(dc);
         var inset = rect ? w / 14 : w / 9;
-        var top = rect ? h / 12 : h / 11;
+        var top = rect ? h / 12 : h / 13;
         panel(dc, inset / 2, top, w - inset, h - top * 2, h / 10, Face.UNDERLAY);
 
-        var y = top + h / 30;
+        var y = top + h / 45;
         var big = Graphics.FONT_MEDIUM;
         var running = f.phase == Face.PHASE_ACTIVE;
         var failed = f.control() == Face.CONTROL_DETAILS || f.reason == Face.REASON_TIMEOUT_LAUNCH;
@@ -428,14 +428,14 @@ module FaceDraw {
             dc.drawText(w / 2, y, Graphics.FONT_XTINY, sub, Graphics.TEXT_JUSTIFY_CENTER);
             y += dc.getFontHeight(Graphics.FONT_XTINY);
         }
-        y += h / 40;
+        y += h / 50;
         // Nothing held and nothing running: the row would only say zero.
         if (f.engaged() || f.heldSec != 0) {
             row(dc, Face.str(Rez.Strings.HeldOnWatch), f.heldText(), y);
-            y += (dc.getFontHeight(Graphics.FONT_XTINY) * 11) / 10;
+            y += dc.getFontHeight(Graphics.FONT_XTINY);
         }
         row(dc, Face.str(Rez.Strings.PhoneCheckedIn), f.phoneText(), y);
-        y += (dc.getFontHeight(Graphics.FONT_XTINY) * 13) / 10;
+        y += (dc.getFontHeight(Graphics.FONT_XTINY) * 115) / 100;
 
         var lines = [] as Array<String>;
         var link = f.phoneAgoSec == -1 && !f.engaged();
@@ -456,7 +456,8 @@ module FaceDraw {
             var bh = (dc.getFontHeight(Graphics.FONT_SMALL) * 17) / 10;
             bottom = h - top - bh - h / 30;
         }
-        block(dc, text, Graphics.FONT_XTINY, Face.CALM, y, bottom, inset / 2 + w / 30);
+        var margin = rect ? inset / 2 + w / 30 : w / 20;
+        block(dc, text, Graphics.FONT_XTINY, Face.CALM, y, bottom, margin);
         if (link) {
             control(dc, Face.CONTROL_LINK, h - top - (dc.getFontHeight(Graphics.FONT_SMALL) * 17) / 20 - h / 40);
         }
