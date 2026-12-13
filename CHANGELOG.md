@@ -10,6 +10,7 @@ all notable changes to `solstone-garmin` are documented in this file.
 - watch storage cleanup no longer interrupts Bluetooth delivery to your phone.
 - when the microphone keeps slowing down, the session stops cleanly with a notice instead of retrying in a loop.
 - on round watches, longer notes on the details screen during a running session could lose their last words; the full note now fits.
+- if the microphone fell behind during a five-minute window, that clip could still be saved as a full five minutes; short clips are now labeled with their shorter length.
 
 ## [1.1] - 2026-12-05
 

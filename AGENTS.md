@@ -28,8 +28,11 @@ machine names, and signing keys. Reference only public files in this repository
   (`Rez.Strings.PillMicStalled`) when the 45 s silence watchdog expires without
   non-empty chunks or when delivered Opus bytes fall below 70% of nominal rate
   over a 60 s window (do not hide stalls or sub-realtime capture behind an
-  active state), and seal under-filled segments (`< 85%` of expected bytes) as
-  `FLAG_SEG_PARTIAL` with audio-derived duration. Empty 0-byte audio chunks must
+  active state), and seal segments whose delivered RFC 7845 48 kHz Ogg Opus
+  granule duration falls more than 5 s behind wall time (or `< 85%` of expected
+  bytes in non-Ogg passthrough fallback) as `FLAG_SEG_PARTIAL` with clamped
+  audio duration (capped at 297 s on clamped short windows so downstream phone
+  rounding never labels a short window `_300`). Empty 0-byte audio chunks must
   never reset the stall watchdog. Never overwrite or clear unconfirmed audio
   when storage fills.
 - **Enforce the strict 3-permission allowlist.** Declare only `AudioInput`,

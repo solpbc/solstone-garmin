@@ -955,3 +955,342 @@ function testOggSplitterBitExactCrcAndRebase(logger as Test.Logger) as Boolean {
     logger.debug("Ogg Opus page-boundary splitter & GF(2) CRC-32 rebase verified (pages=" + n40 + "/" + n41 + "/" + n42 + ", 20h Long granule, 0 empty tails, mid-page fallback clean)");
     return true;
 }
+
+(:debug)
+function testBuildFastOggPage(htype as Number, gran as Long, serial as Number, seq as Number, payload as ByteArray) as ByteArray {
+    var plen = payload.size();
+    var nseg = (plen / 255) + 1;
+    var hdr = new [27 + nseg]b;
+    hdr[0] = 0x4F;
+    hdr[1] = 0x67;
+    hdr[2] = 0x67;
+    hdr[3] = 0x53;
+    hdr[4] = 0x00;
+    hdr[5] = htype & 0xFF;
+    for (var g = 0; g < 8; g++) {
+        hdr[6 + g] = ((gran >> (g * 8)) & 0xFFl).toNumber();
+    }
+    for (var s = 0; s < 4; s++) {
+        hdr[14 + s] = (serial >> (s * 8)) & 0xFF;
+        hdr[18 + s] = (seq >> (s * 8)) & 0xFF;
+    }
+    hdr[26] = nseg & 0xFF;
+    var rem = plen;
+    for (var l = 0; l < nseg; l++) {
+        if (rem >= 255) {
+            hdr[27 + l] = 255;
+            rem -= 255;
+        } else {
+            hdr[27 + l] = rem;
+            rem = 0;
+        }
+    }
+    hdr.addAll(payload);
+    return hdr;
+}
+
+(:test)
+function testOggGranuleShortWindowLabelling(logger as Test.Logger) as Boolean {
+    var opusHead = [0x4F, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64, 1, 1, 0x38, 0x01, 0x80, 0x3E, 0, 0, 0, 0, 0]b;
+    var opusTags = [0x4F, 0x70, 0x75, 0x73, 0x54, 0x61, 0x67, 0x73, 4, 0, 0, 0, 0x74, 0x65, 0x73, 0x74]b;
+    var serial = 0x2468ACE0;
+    var p0 = testBuildSyntheticOggPage(0x02, 0l, serial, 0, opusHead);
+    var p1 = testBuildSyntheticOggPage(0x00, 0l, serial, 1, opusTags);
+    var relOpts = { :offset => 18, :endianness => Lang.ENDIAN_BIG };
+
+    // (a) Short 278s Ogg window with realistic high byte count (~1,009 KB = 93.4% of 3,600 B/s * 300s,
+    // well above the 85% byte-rate fallback): MUST seal with FLAG_SEG_PARTIAL and relMs == 278,000.
+    Storage.clearValues();
+    var ringShort = new VoiceStorageRing();
+    var engShort = new VoiceCaptureEngine();
+    engShort.testEnterRunning(70, -420);
+    engShort.testCallbacks().onData(p0);
+    engShort.testCallbacks().onData(p1);
+    engShort.tick(ringShort);
+
+    var bigPayload = new [8136]b;
+    for (var idx = 0; idx < 123; idx++) {
+        var granStep = ((idx + 1).toLong()) * 96000l;
+        engShort.testCallbacks().onData(testBuildFastOggPage(0x00, granStep, serial, idx + 2, bigPayload));
+        if ((idx % 4) == 3) {
+            engShort.tick(ringShort);
+            if (ringShort.pendingCount() >= 8) {
+                ringShort.onAckConfirmed(ringShort.headSeq() - 1);
+            }
+        }
+    }
+    engShort.tick(ringShort);
+    if (ringShort.pendingCount() >= 8) {
+        ringShort.onAckConfirmed(ringShort.headSeq() - 1);
+    }
+    engShort.testBackdateTimers(300000, 0);
+    engShort.testCallbacks().onData(testBuildFastOggPage(0x00, 13344000l, serial, 125, new [1200]b));
+    Test.assert(engShort.tick(ringShort));
+    Test.assertEqual(engShort.getState(), VoiceCaptureEngine.CAP_RUNNING);
+    Test.assertEqual(engShort.segId(), 71);
+    Test.assertEqual(engShort.reinitCount(), 0);
+
+    var shortSlab = ringShort.readSlab(ringShort.headSeq() - 1) as ByteArray;
+    Test.assert((shortSlab[5] & VoiceProto.FLAG_SEG_END) != 0);
+    Test.assert((shortSlab[5] & VoiceProto.FLAG_SEG_PARTIAL) != 0);
+    var shortRelMs = shortSlab.decodeNumber(Lang.NUMBER_FORMAT_UINT32, relOpts).toNumber();
+    Test.assertEqual(shortRelMs, 278000);
+
+    // (b) seg 0 warmup (298s in 300.5s), rebased full (300s in 300s), rebased tolerance twin (296s in 300s),
+    // threshold breach (294s in 300s), and delayed-rotation phone +2.5s dead-zone ceiling (298s in 304s -> 297,000).
+    Storage.clearValues();
+    var ringSeq = new VoiceStorageRing();
+    var engSeq = new VoiceCaptureEngine();
+    engSeq.testEnterRunning(80, -420);
+    var smallAud = new [360]b;
+    engSeq.testCallbacks().onData(p0);
+    engSeq.testCallbacks().onData(p1);
+    engSeq.testCallbacks().onData(testBuildSyntheticOggPage(0x00, 48000l, serial, 2, smallAud));
+    engSeq.tick(ringSeq);
+
+    // seg 80 (seg 0 warmup: 298s in 300.5s -> complete)
+    engSeq.testBackdateTimers(300500, 0);
+    engSeq.testCallbacks().onData(testBuildSyntheticOggPage(0x00, 14304000l, serial, 3, smallAud));
+    Test.assert(engSeq.tick(ringSeq));
+    var s80 = ringSeq.readSlab(ringSeq.headSeq() - 1) as ByteArray;
+    Test.assert((s80[5] & VoiceProto.FLAG_SEG_END) != 0);
+    Test.assert((s80[5] & VoiceProto.FLAG_SEG_PARTIAL) == 0);
+    var r80 = s80.decodeNumber(Lang.NUMBER_FORMAT_UINT32, relOpts).toNumber();
+    Test.assert(r80 >= 295000 && r80 <= 305000);
+
+    // seg 81 (rebased steady-state 300s in 300s, low bytes -> proves Ogg granule beats byte proxy on quiet VBR too)
+    var base81 = 14304000l;
+    engSeq.testCallbacks().onData(testBuildSyntheticOggPage(0x00, base81 + 48000l, serial, 4, smallAud));
+    engSeq.tick(ringSeq);
+    engSeq.testBackdateTimers(300000, 0);
+    engSeq.testCallbacks().onData(testBuildSyntheticOggPage(0x00, base81 + 14400000l, serial, 5, smallAud));
+    Test.assert(engSeq.tick(ringSeq));
+    var s81 = ringSeq.readSlab(ringSeq.headSeq() - 1) as ByteArray;
+    Test.assert((s81[5] & VoiceProto.FLAG_SEG_END) != 0);
+    Test.assert((s81[5] & VoiceProto.FLAG_SEG_PARTIAL) == 0);
+    var r81 = s81.decodeNumber(Lang.NUMBER_FORMAT_UINT32, relOpts).toNumber();
+    Test.assert(r81 >= 295000 && r81 <= 305000);
+
+    // seg 82 (rebased 296s in 300s = 4s shortfall <= 5s tolerance -> complete)
+    var base82 = base81 + 14400000l;
+    engSeq.testCallbacks().onData(testBuildSyntheticOggPage(0x00, base82 + 48000l, serial, 6, smallAud));
+    engSeq.tick(ringSeq);
+    engSeq.testBackdateTimers(300000, 0);
+    engSeq.testCallbacks().onData(testBuildSyntheticOggPage(0x00, base82 + 14208000l, serial, 7, smallAud));
+    Test.assert(engSeq.tick(ringSeq));
+    var s82 = ringSeq.readSlab(ringSeq.headSeq() - 1) as ByteArray;
+    Test.assert((s82[5] & VoiceProto.FLAG_SEG_END) != 0);
+    Test.assert((s82[5] & VoiceProto.FLAG_SEG_PARTIAL) == 0);
+    var r82 = s82.decodeNumber(Lang.NUMBER_FORMAT_UINT32, relOpts).toNumber();
+    Test.assert(r82 >= 295000 && r82 <= 305000);
+
+    // seg 83 (rebased 294s in 300s = 6s shortfall > 5s tolerance -> partial, relMs == 294,000)
+    var base83 = base82 + 14208000l;
+    engSeq.testCallbacks().onData(testBuildSyntheticOggPage(0x00, base83 + 48000l, serial, 8, smallAud));
+    engSeq.tick(ringSeq);
+    engSeq.testBackdateTimers(300000, 0);
+    engSeq.testCallbacks().onData(testBuildSyntheticOggPage(0x00, base83 + 14112000l, serial, 9, smallAud));
+    Test.assert(engSeq.tick(ringSeq));
+    var s83 = ringSeq.readSlab(ringSeq.headSeq() - 1) as ByteArray;
+    Test.assert((s83[5] & VoiceProto.FLAG_SEG_END) != 0);
+    Test.assert((s83[5] & VoiceProto.FLAG_SEG_PARTIAL) != 0);
+    Test.assertEqual(s83.decodeNumber(Lang.NUMBER_FORMAT_UINT32, relOpts).toNumber(), 294000);
+
+    // seg 84 (delayed rotation: 298s audio in 304s wall time -> capped at 297,000 so phone +2.5s stays _299 < _300)
+    var base84 = base83 + 14112000l;
+    engSeq.testCallbacks().onData(testBuildSyntheticOggPage(0x00, base84 + 48000l, serial, 10, smallAud));
+    engSeq.tick(ringSeq);
+    engSeq.testBackdateTimers(304000, 0);
+    engSeq.testCallbacks().onData(testBuildSyntheticOggPage(0x00, base84 + 14304000l, serial, 11, smallAud));
+    Test.assert(engSeq.tick(ringSeq));
+    var s84 = ringSeq.readSlab(ringSeq.headSeq() - 1) as ByteArray;
+    Test.assert((s84[5] & VoiceProto.FLAG_SEG_END) != 0);
+    Test.assert((s84[5] & VoiceProto.FLAG_SEG_PARTIAL) != 0);
+    Test.assertEqual(s84.decodeNumber(Lang.NUMBER_FORMAT_UINT32, relOpts).toNumber(), 297000);
+
+    // (c) 20-hour 64-bit granule rebase (> 2^31): 271s audio in 301s wall time -> FLAG_SEG_PARTIAL + relMs == 271,000
+    // with bit-exact standalone Ogg CRC-32 verification.
+    Storage.clearValues();
+    var ring20h = new VoiceStorageRing();
+    var eng20h = new VoiceCaptureEngine();
+    eng20h.testEnterRunning(90, -420);
+    var gran20h = 3456000000l;
+    eng20h.testCallbacks().onData(p0);
+    eng20h.testCallbacks().onData(p1);
+    eng20h.testCallbacks().onData(testBuildSyntheticOggPage(0x00, 48000l, serial, 2, smallAud));
+    eng20h.tick(ring20h);
+    eng20h.testBackdateTimers(300000, 0);
+    eng20h.testCallbacks().onData(testBuildSyntheticOggPage(0x00, gran20h, serial, 3, smallAud));
+    Test.assert(eng20h.tick(ring20h));
+
+    eng20h.testCallbacks().onData(testBuildSyntheticOggPage(0x00, gran20h + 48000l, serial, 4, smallAud));
+    eng20h.tick(ring20h);
+    eng20h.testBackdateTimers(301000, 0);
+    eng20h.testCallbacks().onData(testBuildSyntheticOggPage(0x00, gran20h + 13008000l, serial, 5, smallAud));
+    Test.assert(eng20h.tick(ring20h));
+    var s91 = ring20h.readSlab(ring20h.headSeq() - 1) as ByteArray;
+    Test.assert((s91[5] & VoiceProto.FLAG_SEG_END) != 0);
+    Test.assert((s91[5] & VoiceProto.FLAG_SEG_PARTIAL) != 0);
+    Test.assertEqual(s91.decodeNumber(Lang.NUMBER_FORMAT_UINT32, relOpts).toNumber(), 271000);
+    var r91 = testReassembleSegFromRing(ring20h, 91);
+    Test.assert(r91["start"] as Boolean);
+    Test.assert(r91["end"] as Boolean);
+    testVerifyStandaloneOgg(r91["bytes"] as ByteArray, 4, true, 48000l);
+
+    Storage.clearValues();
+    logger.debug("Ogg granule short-window labelling verified (278s=" + shortRelMs + "ms, 298s/300s/296s complete, 294s/304s->297s/20h-271s short)");
+    return true;
+}
+
+(:test)
+function testOggGranuleEdgeCasesAndResets(logger as Test.Logger) as Boolean {
+    var opusHead = [0x4F, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64, 1, 1, 0x38, 0x01, 0x80, 0x3E, 0, 0, 0, 0, 0]b;
+    var opusTags = [0x4F, 0x70, 0x75, 0x73, 0x54, 0x61, 0x67, 0x73, 4, 0, 0, 0, 0x74, 0x65, 0x73, 0x74]b;
+    var serial = 0x13579BDF;
+    var p0 = testBuildSyntheticOggPage(0x02, 0l, serial, 0, opusHead);
+    var p1 = testBuildSyntheticOggPage(0x00, 0l, serial, 1, opusTags);
+    var smallAud = new [360]b;
+    var relOpts = { :offset => 18, :endianness => Lang.ENDIAN_BIG };
+
+    // (a) CAP_STOPPING drain loop + continuation page (gran == -1l):
+    // queued 4,254,264l (88,630 ms) page + continuation page drained during CAP_STOPPING must report exact 88,630 ms.
+    Storage.clearValues();
+    var ringStop = new VoiceStorageRing();
+    var engStop = new VoiceCaptureEngine();
+    engStop.testEnterRunning(100, -420);
+    engStop.testCallbacks().onData(p0);
+    engStop.testCallbacks().onData(p1);
+    engStop.testCallbacks().onData(testBuildSyntheticOggPage(0x00, 48000l, serial, 2, smallAud));
+    engStop.tick(ringStop);
+    engStop.testBackdateTimers(124000, 0);
+    engStop.stopSession(VoiceProto.END_USER_STOP);
+    // Queue 8 filler pages (consumed by tick()'s top-of-tick drained < 8 loop) followed by the
+    // 4,254,264l (88,630 ms) page + continuation page (-1l) so CAP_STOPPING's drain loop genuinely drains them.
+    var tinyAud = new [16]b;
+    for (var fi = 0; fi < 8; fi++) {
+        engStop.testCallbacks().onData(testBuildSyntheticOggPage(0x00, ((fi + 2).toLong()) * 48000l, serial, 3 + fi, tinyAud));
+    }
+    engStop.testCallbacks().onData(testBuildSyntheticOggPage(0x00, 4254264l, serial, 11, smallAud));
+    engStop.testCallbacks().onData(testBuildSyntheticOggPage(0x01, -1l, serial, 12, smallAud));
+    engStop.testCallbacks().onComplete();
+    Test.assert(engStop.tick(ringStop));
+    var s100 = ringStop.readSlab(ringStop.headSeq() - 1) as ByteArray;
+    Test.assert((s100[5] & VoiceProto.FLAG_SEG_END) != 0);
+    Test.assert((s100[5] & VoiceProto.FLAG_SEG_PARTIAL) != 0);
+    Test.assertEqual(s100.decodeNumber(Lang.NUMBER_FORMAT_UINT32, relOpts).toNumber(), 88630);
+
+    // (b) Pre-page reset after clean EOS rotation (completeRotation):
+    // immediately after rotation, segAudioDurationMs() == 0; sealing next seg after >5s with 0 completed audio pages
+    // must report relMs == 0 (never inheriting seg 110's 300,000 ms).
+    Storage.clearValues();
+    var ringRot = new VoiceStorageRing();
+    var engRot = new VoiceCaptureEngine();
+    engRot.testEnterRunning(110, -420);
+    engRot.testCallbacks().onData(p0);
+    engRot.testCallbacks().onData(p1);
+    engRot.testCallbacks().onData(testBuildSyntheticOggPage(0x00, 48000l, serial, 2, smallAud));
+    engRot.tick(ringRot);
+    engRot.testBackdateTimers(300000, 0);
+    engRot.testCallbacks().onData(testBuildSyntheticOggPage(0x00, 14400000l, serial, 3, smallAud));
+    Test.assert(engRot.tick(ringRot));
+    Test.assertEqual(engRot.segId(), 111);
+    Test.assertEqual(engRot.testOggSplitter().segAudioDurationMs(), 0);
+
+    // Feed only the first 100 bytes of seg 111's first audio page (emits cached header + incomplete page body)
+    var nextPage = testBuildSyntheticOggPage(0x00, 14448000l, serial, 4, smallAud);
+    engRot.testCallbacks().onData(nextPage.slice(0, 100));
+    engRot.tick(ringRot);
+    Test.assertEqual(engRot.testOggSplitter().segAudioDurationMs(), 0);
+    engRot.testBackdateTimers(10000, 0);
+    engRot.stopSession(VoiceProto.END_USER_STOP);
+    engRot.testCallbacks().onComplete();
+    Test.assert(engRot.tick(ringRot));
+    var s111 = ringRot.readSlab(ringRot.headSeq() - 1) as ByteArray;
+    Test.assert((s111[5] & VoiceProto.FLAG_SEG_END) != 0);
+    Test.assert((s111[5] & VoiceProto.FLAG_SEG_PARTIAL) != 0);
+    Test.assertEqual(s111.decodeNumber(Lang.NUMBER_FORMAT_UINT32, relOpts).toNumber(), 0);
+
+    // (c) Pre-page reset after forced 5s mid-page soft-rotation (forcePrepareNextSegment + _dropUntilNextPage):
+    Storage.clearValues();
+    var ringForce = new VoiceStorageRing();
+    var engForce = new VoiceCaptureEngine();
+    engForce.testEnterRunning(120, -420);
+    engForce.testCallbacks().onData(p0);
+    engForce.testCallbacks().onData(p1);
+    engForce.testCallbacks().onData(testBuildSyntheticOggPage(0x00, 13344000l, serial, 2, smallAud));
+    var midPage = testBuildSyntheticOggPage(0x00, 13392000l, serial, 3, smallAud);
+    engForce.testCallbacks().onData(midPage.slice(0, 100));
+    engForce.tick(ringForce);
+    engForce.testBackdateTimers(305500, 0);
+    Test.assert(engForce.tick(ringForce));
+    Test.assertEqual(engForce.segId(), 121);
+    var s120 = ringForce.readSlab(ringForce.headSeq() - 1) as ByteArray;
+    Test.assert((s120[5] & VoiceProto.FLAG_SEG_END) != 0);
+    Test.assert((s120[5] & VoiceProto.FLAG_SEG_PARTIAL) != 0);
+    Test.assertEqual(s120.decodeNumber(Lang.NUMBER_FORMAT_UINT32, relOpts).toNumber(), 278000);
+    // Immediately after forcePrepareNextSegment(), segAudioDurationMs() must be 0
+    Test.assertEqual(engForce.testOggSplitter().segAudioDurationMs(), 0);
+
+    // Finish dropped tail + feed only partial first page of seg 121 (0 completed pages)
+    var postDrop = testBuildSyntheticOggPage(0x00, 13440000l, serial, 4, smallAud);
+    var dropAndPartial = new [0]b;
+    dropAndPartial.addAll(midPage.slice(100, midPage.size()));
+    dropAndPartial.addAll(postDrop.slice(0, 80));
+    engForce.testCallbacks().onData(dropAndPartial);
+    engForce.tick(ringForce);
+    Test.assertEqual(engForce.testOggSplitter().segAudioDurationMs(), 0);
+    engForce.testBackdateTimers(10000, 0);
+    engForce.stopSession(VoiceProto.END_USER_STOP);
+    engForce.testCallbacks().onComplete();
+    Test.assert(engForce.tick(ringForce));
+    var s121 = ringForce.readSlab(ringForce.headSeq() - 1) as ByteArray;
+    Test.assert((s121[5] & VoiceProto.FLAG_SEG_END) != 0);
+    Test.assert((s121[5] & VoiceProto.FLAG_SEG_PARTIAL) != 0);
+    Test.assertEqual(s121.decodeNumber(Lang.NUMBER_FORMAT_UINT32, relOpts).toNumber(), 0);
+
+    // (d) Zero-body Ogg EOS page rotation (finishPageHeader _payloadRem == 0):
+    Storage.clearValues();
+    var ringZero = new VoiceStorageRing();
+    var engZero = new VoiceCaptureEngine();
+    engZero.testEnterRunning(130, -420);
+    engZero.testCallbacks().onData(p0);
+    engZero.testCallbacks().onData(p1);
+    engZero.testCallbacks().onData(testBuildSyntheticOggPage(0x00, 48000l, serial, 2, smallAud));
+    engZero.tick(ringZero);
+    engZero.testBackdateTimers(300000, 0);
+    engZero.testCallbacks().onData(testBuildSyntheticOggPage(0x00, 13344000l, serial, 3, new [0]b));
+    Test.assert(engZero.tick(ringZero));
+    Test.assertEqual(engZero.segId(), 131);
+    var s130 = ringZero.readSlab(ringZero.headSeq() - 1) as ByteArray;
+    Test.assert((s130[5] & VoiceProto.FLAG_SEG_END) != 0);
+    Test.assert((s130[5] & VoiceProto.FLAG_SEG_PARTIAL) != 0);
+    Test.assertEqual(s130.decodeNumber(Lang.NUMBER_FORMAT_UINT32, relOpts).toNumber(), 278000);
+
+    // (e) Mid-stream OGG_PASSTHROUGH fallback after _headerReady == true:
+    // resets segAudioDurationMs() to -1 and delegates to byte-rate fallback.
+    Storage.clearValues();
+    var ringPass = new VoiceStorageRing();
+    var engPass = new VoiceCaptureEngine();
+    engPass.testEnterRunning(140, -420);
+    engPass.testCallbacks().onData(p0);
+    engPass.testCallbacks().onData(p1);
+    engPass.testCallbacks().onData(testBuildSyntheticOggPage(0x00, 14400000l, serial, 2, smallAud));
+    engPass.tick(ringPass);
+    Test.assertEqual(engPass.testOggSplitter().segAudioDurationMs(), 300000);
+    engPass.testCallbacks().onData([0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04]b);
+    engPass.tick(ringPass);
+    Test.assert(!engPass.testOggSplitter().isActive());
+    Test.assertEqual(engPass.testOggSplitter().segAudioDurationMs(), -1);
+    engPass.testBackdateTimers(300000, 0);
+    Test.assert(engPass.tick(ringPass));
+    var s140 = ringPass.readSlab(ringPass.headSeq() - 1) as ByteArray;
+    Test.assert((s140[5] & VoiceProto.FLAG_SEG_END) != 0);
+    Test.assert((s140[5] & VoiceProto.FLAG_SEG_PARTIAL) != 0);
+    var r140 = s140.decodeNumber(Lang.NUMBER_FORMAT_UINT32, relOpts).toNumber();
+    // ~487 B / 3,600 B/s = ~135 ms (> 0 and < 5,000 ms, proving byte fallback ran instead of 0 or 300,000)
+    Test.assert(r140 > 0 && r140 < 5000);
+
+    Storage.clearValues();
+    logger.debug("Ogg granule edge cases verified (CAP_STOPPING+cont=88630ms, pre-page resets=0, zero-body EOS=278000ms, mid-stream passthrough=" + r140 + "ms)");
+    return true;
+}

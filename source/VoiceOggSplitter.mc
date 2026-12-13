@@ -41,6 +41,7 @@ class VoiceOggSplitter {
     private var _nextBaseGran as Long = 0l;
     private var _lastGoodGran as Long = 0l;
     private var _pageGran as Long = -1l;
+    private var _segAudioGran as Long = -1l;
     private var _outPageSeq as Number = 2;
     private var _rotateAfterPage as Boolean = false;
     private var _dropUntilNextPage as Boolean = false;
@@ -83,6 +84,7 @@ class VoiceOggSplitter {
         _nextBaseGran = 0l;
         _lastGoodGran = 0l;
         _pageGran = -1l;
+        _segAudioGran = -1l;
         _outPageSeq = 2;
         _rotateAfterPage = false;
         _dropUntilNextPage = false;
@@ -92,6 +94,22 @@ class VoiceOggSplitter {
     public function isHeaderReady() as Boolean { return _headerReady; }
     public function isPendingHeaderEmit() as Boolean { return _needEmitHeader; }
     public function isRebasing() as Boolean { return _rebasing; }
+
+    // Exact RFC 7845 48 kHz Ogg Opus audio duration (ms) delivered in the current segment,
+    // or -1 when not tracking an active Ogg stream past OpusHead/OpusTags.
+    public function segAudioDurationMs() as Number {
+        if (_state == OGG_PASSTHROUGH || !_headerReady) {
+            return -1;
+        }
+        if (_segAudioGran < 0l) {
+            return 0;
+        }
+        var ms = _segAudioGran / 48l;
+        if (ms > 2147483647l) {
+            return 2147483647;
+        }
+        return ms.toNumber();
+    }
 
     // Fallback hook when a 5s safety deadline forces raw soft-rotation mid-page:
     // if mid-page, drop only the remaining tail bytes until the next clean OggS page boundary
@@ -106,6 +124,7 @@ class VoiceOggSplitter {
                 _dropUntilNextPage = true;
             }
         }
+        _segAudioGran = -1l;
         _rotateAfterPage = false;
     }
 
@@ -217,6 +236,7 @@ class VoiceOggSplitter {
                         _hdrPos = 0;
                     }
                 } else if (_rotateAfterPage && _payloadRem == 0) {
+                    _segAudioGran = (_nextBaseGran >= _baseGran) ? (_nextBaseGran - _baseGran) : 0l;
                     if (!engine.emitFinalSegmentChunk(ring, slice, now)) {
                         return false;
                     }
@@ -231,6 +251,7 @@ class VoiceOggSplitter {
                     if (_payloadRem == 0) {
                         if (_pageGran >= 0l) {
                             _lastGoodGran = _pageGran;
+                            _segAudioGran = (_pageGran >= _baseGran) ? (_pageGran - _baseGran) : 0l;
                         }
                         _state = OGG_HDR;
                         _hdrPos = 0;
@@ -252,6 +273,7 @@ class VoiceOggSplitter {
         now as Number
     ) as Boolean {
         _state = OGG_PASSTHROUGH;
+        _segAudioGran = -1l;
         _rotateAfterPage = false;
         if (_hdrPos > 0) {
             var prefix = _hdrBuf.slice(0, _hdrPos);
@@ -291,6 +313,7 @@ class VoiceOggSplitter {
                 _state = OGG_PASSTHROUGH;
                 _oggHeader = null;
                 _headerReady = false;
+                _segAudioGran = -1l;
                 _hdrPos = 0;
                 return engine.emitAudioBytes(ring, hdrBytes, now);
             }
@@ -360,6 +383,7 @@ class VoiceOggSplitter {
         var outHdr = combineHeaderAndLace();
         if (_payloadRem == 0) {
             if (_rotateAfterPage) {
+                _segAudioGran = (_nextBaseGran >= _baseGran) ? (_nextBaseGran - _baseGran) : 0l;
                 if (!engine.emitFinalSegmentChunk(ring, outHdr, now)) {
                     return false;
                 }
@@ -370,6 +394,7 @@ class VoiceOggSplitter {
                 }
                 if (gran >= 0l) {
                     _lastGoodGran = gran;
+                    _segAudioGran = (gran >= _baseGran) ? (gran - _baseGran) : 0l;
                 }
             }
             _state = OGG_HDR;
@@ -387,6 +412,7 @@ class VoiceOggSplitter {
     private function completeRotation(engine as VoiceCaptureEngine, now as Number) as Void {
         _baseGran = _nextBaseGran;
         _lastGoodGran = _nextBaseGran;
+        _segAudioGran = -1l;
         _outPageSeq = 2;
         _rebasing = true;
         _rotateAfterPage = false;

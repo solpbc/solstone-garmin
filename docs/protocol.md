@@ -49,7 +49,7 @@ local link-status frames (`SLVS`).
 | `8..11` | 4 | `uint32` | `seq` | Monotonic global slab sequence (idempotency and oldest-first ordering key) |
 | `12..15` | 4 | `uint32` | `segEpoch` | Watch UTC epoch seconds at segment start |
 | `16..17` | 2 | `int16` | `tzOffsetMin` | Watch local UTC offset in signed minutes at segment start |
-| `18..21` | 4 | `uint32` | `relMs` | Milliseconds elapsed since segment start |
+| `18..21` | 4 | `uint32` | `relMs` | Milliseconds elapsed since segment start (clamped to delivered audio duration, max 297,000 ms, when delivered audio falls behind wall time and sets `FLAG_SEG_PARTIAL`) |
 | `22` | 1 | `uint8` | `rateKhz` | Sample rate in kHz (`16` or `8`) |
 | `23` | 1 | `uint8` | `reserved` | Reserved (`0`) |
 | `24..25` | 2 | `uint16` | `payloadLen` | Exact Ogg Opus payload byte count following byte 27 |

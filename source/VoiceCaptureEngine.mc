@@ -76,7 +76,9 @@ class VoiceCaptureEngine {
     private const STALL_TIMEOUT_MS as Number = 45000; // < 60s attention bound, > 20s flash pause margin
     private const RATE_WINDOW_MS as Number = 60000;   // 60s sliding byte-rate window for sub-realtime capture detection
     private const RATE_MIN_PCT as Number = 70;        // < 70% of nominal Opus byte rate flags degraded capture
-    private const SEAL_MIN_PCT as Number = 85;        // < 85% of expected segment bytes forces honest partial seal
+    private const SHORT_AUDIO_TOLERANCE_MS as Number = 5000; // > 5s audio shortfall behind wall clock marks window short
+    private const SHORT_PARTIAL_MAX_MS as Number = 297000;   // Cap clamped partial relMs so phone +2.5s rounding stays < 300s
+    private const SEAL_MIN_PCT as Number = 85;        // Non-Ogg passthrough fallback: < 85% expected bytes forces partial seal
     private const SETTLE_MS as Number = 300;
     private const REINIT_SETTLE_MS as Number = 1000;
     private const STOP_TIMEOUT_MS as Number = 3000;
@@ -145,15 +147,24 @@ class VoiceCaptureEngine {
         return (_rateKhz == 8) ? 2700 : 3600;
     }
 
-    // Clamp reported segment duration to audio-derived bytes when sub-realtime capture under-filled the segment.
+    // Clamp reported segment duration to delivered audio duration when capture fell behind wall time.
+    // Primary path uses exact RFC 7845 48 kHz Ogg Opus granule duration; byte-rate fallback runs only
+    // when the splitter has no active Ogg granule state (e.g. non-Ogg passthrough).
     public function honestSegDurationMs(relMs as Number) as Number {
+        var oggMs = _ogg.segAudioDurationMs();
+        if (oggMs >= 0) {
+            if (relMs > SHORT_AUDIO_TOLERANCE_MS && oggMs < (relMs - SHORT_AUDIO_TOLERANCE_MS)) {
+                return (oggMs > SHORT_PARTIAL_MAX_MS) ? SHORT_PARTIAL_MAX_MS : oggMs;
+            }
+            return relMs;
+        }
         var bps = nominalBytesPerSec();
         if (relMs >= 10000 && _segBytes > 0) {
             var sealMinBytes = (relMs / 1000) * ((bps * SEAL_MIN_PCT) / 100);
             if (_segBytes < sealMinBytes) {
                 var estMs = ((_segBytes / bps) * 1000) + (((_segBytes % bps) * 1000) / bps);
                 if (estMs > 0 && estMs < relMs) {
-                    return estMs;
+                    return (estMs > SHORT_PARTIAL_MAX_MS) ? SHORT_PARTIAL_MAX_MS : estMs;
                 }
             }
         }
