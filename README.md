@@ -1,46 +1,50 @@
 # solstone-garmin
 
-The [solstone](https://solstone.app) app for Garmin watches, built for voice
+the [solstone](https://solstone.app) app for Garmin watches, built for voice
 sessions you start on your wrist so they move through the solstone app on your
-phone into your journal. When your phone is out of reach, audio stays on your
+phone into your journal. when your phone is out of reach, audio stays on your
 watch until it reconnects.
 
-## Status
+## status
 
-Published on the Garmin Connect IQ Store (Connect IQ API level 6.0.3+, SDK
-9.3.0), targeting all 23 watches declared in `manifest.xml`. Works with the
-solstone app on Android; iPhone companion support is in progress.
+published on the Garmin Connect IQ Store (Connect IQ API level 6.0.3+, SDK
+9.3.0), targeting all 23 watches declared in `manifest.xml`. works with the
+solstone app on iphone and android.
 
-## How it works
+## how it works
 
-1. Open `solstone` from the watch's apps menu or a button shortcut and start a
-   voice session. (The app omits a glance and watch-face complication because
+1. open `solstone` from the watch's apps menu or a button shortcut and start a
+   voice session. (the app omits a glance and watch-face complication because
    Garmin closes apps launched from those surfaces after about two minutes and
    stops the microphone when returning to the watch face.)
-2. Audio is encoded on the watch as 16 kHz mono Ogg Opus with noise reduction
-   (`FILTER_NREC`, when supported) in 5-minute segments, stored on the watch in
-   `Application.Storage`, and moves over Bluetooth through Garmin Connect in
-   strict half-duplex bursts.
-3. When your phone is away, over half an hour of voice audio fits on the watch;
+2. audio is encoded on the watch as 16 kHz mono Ogg Opus with noise reduction
+   (`FILTER_NREC`, when supported) in 5-minute segments and stored on the watch
+   in `Application.Storage`. it moves over Bluetooth in strict half-duplex
+   bursts: directly to the solstone app on iphone (where Garmin Connect is used
+   during setup to find and choose the watch), or through Garmin Connect to the
+   solstone app on android.
+3. when your phone is away, over half an hour of voice audio fits on the watch;
    the session stops when storage fills without overwriting audio that has not
-   reached your phone yet. Once your phone reconnects, waiting audio moves
+   reached your phone yet. once your phone reconnects, waiting audio moves
    oldest first and continues in the background after you close the watch app.
 
-## Privacy
+## privacy
 
-- Audio stays on your watch until it moves over Bluetooth through Garmin Connect
-  to the solstone app on your phone, and from there into your journal on a
-  device you own.
-- The watch holds no journal credentials and makes no direct connection to any
+- audio stays on your watch until it moves over Bluetooth to the solstone app
+  on your phone, and from there into your journal on a device you own. on
+  iphone, Garmin Connect is used during setup to find and choose the watch, and
+  audio moves directly to the solstone app; on android, audio moves through
+  Garmin Connect to the solstone app.
+- the watch holds no journal credentials and makes no direct connection to any
   sol pbc server or to the internet.
-- The app declares only the three Connect IQ permissions it uses:
-  `AudioInput`, `Background`, and `Communications`. It declares no location,
+- the app declares only the three Connect IQ permissions it uses:
+  `AudioInput`, `Background`, and `Communications`. it declares no location,
   sensor, or fitness-activity permissions, creates no Garmin FIT activities,
   and includes no analytics, tracking, or crash-reporting SDKs.
 
-## Supported watches
+## supported watches
 
-The 23 Connect IQ 6.0.3+ watches with a built-in microphone declared in
+the 23 Connect IQ 6.0.3+ watches with a built-in microphone declared in
 `manifest.xml`:
 
 - Approach S72 (43mm, 47mm)
@@ -51,7 +55,7 @@ The 23 Connect IQ 6.0.3+ watches with a built-in microphone declared in
 - MARQ (Gen 3)
 - Venu 4 (41mm, 45mm), Venu X1
 
-## Layout
+## layout
 
 ```text
 manifest.xml            app identity, 23 microphone watches, 3 permissions
@@ -60,7 +64,7 @@ source/
   SunArc.mc             sun-arc and night-constellation sky renderer
   VoiceApp.mc           minimal AppBase shell (keeps 64 KB background VM lean)
   VoiceBgService.mc     isolated 64 KB background ServiceDelegate burst drainer
-  VoiceCaptureEngine.mc ISR-minimal audio callbacks and continuous 5-minute capture loop
+  VoiceCaptureEngine.mc ISR-minimal audio callbacks and continuous 5-minute Audio.Capture loop
   VoiceController.mc    foreground master timer, session lifecycle, display gating
   VoiceFace.mc          first-screen and details face layout
   VoiceOggSplitter.mc   streaming Ogg Opus page-boundary splitter with CRC-32 rebasing
@@ -74,9 +78,9 @@ docs/protocol.md        SLV3/SLVS binary wire format and half-duplex flow
 scripts/                formatting/SPDX/permission checks and simulator test runner
 ```
 
-## Build & test
+## build & test
 
-Requires Garmin Connect IQ SDK 9.3.0+ (`monkeyc`, `monkeydo`, `simulator`) with
+requires Garmin Connect IQ SDK 9.3.0+ (`monkeyc`, `monkeydo`, `simulator`) with
 device profiles installed for the targets in `manifest.xml`.
 
 ```bash
@@ -92,10 +96,10 @@ make package DEV_KEY=/path/to/developer_key.der  # signed .iq store bundle
 ephemeral local RSA-4096 signing key under `bin/` automatically when `DEV_KEY`
 is not set. `make package` requires an explicit `DEV_KEY`.
 
-See [AGENTS.md](AGENTS.md) for architecture invariants and Connect IQ runtime
+see [AGENTS.md](AGENTS.md) for architecture invariants and Connect IQ runtime
 constraints, and [docs/protocol.md](docs/protocol.md) for the `SLV3` wire
 specification.
 
-## License
+## license
 
-AGPL-3.0-only. See [LICENSE](LICENSE).
+AGPL-3.0-only. see [LICENSE](LICENSE).

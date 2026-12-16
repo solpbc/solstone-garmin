@@ -4,6 +4,8 @@ all notable changes to `solstone-garmin` are documented in this file.
 
 ## [Unreleased]
 
+## [1.2.2] - 2026-12-14
+
 ### Fixed
 
 - if the microphone fell behind during a five-minute window, that clip could still be saved as a full five minutes; short clips are now labeled with their shorter length.
