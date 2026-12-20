@@ -85,7 +85,7 @@ test: $(KEY_DEP) | $(BIN_DIR)
 	@CIQ_WRAPPER="$(CIQ_WRAPPER)" DEV_KEY="$(EFFECTIVE_KEY)" TEST_DEVICES="$(TEST_DEVICES)" scripts/run-sim-tests.sh
 
 pseudo-locale: $(KEY_DEP) | $(BIN_DIR)
-	@CIQ_WRAPPER="$(CIQ_WRAPPER)" DEV_KEY="$(EFFECTIVE_KEY)" scripts/pseudo-locale.sh --strict
+	@CIQ_WRAPPER="$(CIQ_WRAPPER)" DEV_KEY="$(EFFECTIVE_KEY)" scripts/pseudo-locale.sh --strict $(if $(PSEUDO_DEVICES),--devices "$(PSEUDO_DEVICES)",)
 
 ci: format-check build-all test
 	@echo "CI PASSED (format + 23/23 zero-warning release builds + multi-watch simulator tests)."

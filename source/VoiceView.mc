@@ -79,6 +79,9 @@ class VoiceView extends WatchUi.View {
 
     public function showDetails(on as Boolean) as Void {
         _details = on;
+        if (on) {
+            _confirmAtMs = 0;
+        }
         WatchUi.requestUpdate();
     }
 
@@ -160,7 +163,7 @@ class VoiceInputDelegate extends WatchUi.BehaviorDelegate {
         var snap = _ctrl.getSnapshot();
         var facts = FaceSource.facts(snap, false);
         if (_view.isDetails() && !_ctrl.isRecording() && !_ctrl.isStarting() && !_ctrl.isPhoneLinked()) {
-            if (_ctrl.phoneConnected() && facts.reason != Face.REASON_MIC_PERMISSION) {
+            if (facts.canLink() && _ctrl.phoneConnected()) {
                 _ctrl.requestLinkPhone();
             }
             return true;
@@ -220,7 +223,8 @@ class VoiceInputDelegate extends WatchUi.BehaviorDelegate {
     }
 
     public function onMenu() as Boolean {
-        if (!_ctrl.isPhoneLinked()) {
+        var facts = FaceSource.facts(_ctrl.getSnapshot(), false);
+        if (facts.canLink() && _ctrl.phoneConnected()) {
             _ctrl.requestLinkPhone();
         }
         return true;

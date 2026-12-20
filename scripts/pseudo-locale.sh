@@ -10,7 +10,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CIQ_WRAPPER="${CIQ_WRAPPER:-}"
 DEV_KEY="${DEV_KEY:-${ROOT}/bin/.ephemeral_dev_key.der}"
-DEVICES="fenix8solar47mm fenix843mm fr970 venux1"
+DEVICES="fenix8solar47mm fenix8solar51mm venu441mm fenix843mm fr970 venux1"
 OUT_DIR="${ROOT}/bin/pseudo-locale-out"
 STRICT=0
 CAPTURE_SHOTS=0
@@ -24,11 +24,11 @@ Options:
                      coverage, or plain-English clipping/overflow/dropped words.
                      Pseudo-locale expansion overflow is reported as diagnostics.
   --devices "LIST"   Space-separated Connect IQ device IDs
-                     (default: "fenix8solar47mm fenix843mm fr970 venux1").
+                     (default: "fenix8solar47mm fenix8solar51mm venu441mm fenix843mm fr970 venux1").
   --output DIR       Output directory for logs, report.json, and optional shots
                      (default: bin/pseudo-locale-out).
-  --shots            Also capture simulator PNG/XWD screenshots under DIR/shots
-                     (uses xwd/python PIL or saves raw .xwd when PIL is absent).
+  --shots            Also capture raw Xvfb .xwd framebuffers under DIR/shots
+                     (only when running under a script-managed Xvfb display).
   --help             Show this help.
 EOF
 }
@@ -77,6 +77,7 @@ if [[ ! -f "$DEV_KEY" ]]; then
   openssl genrsa 4096 2>/dev/null | openssl pkcs8 -topk8 -inform PEM -outform DER -nocrypt -out "$DEV_KEY"
 fi
 
+rm -rf "${ROOT}"/bin/pseudo-locale-stage-*
 STAGE_ROOT="$(mktemp -d "${ROOT}/bin/pseudo-locale-stage-XXXXXX")"
 trap 'rm -rf "$STAGE_ROOT"' EXIT INT TERM
 
@@ -106,11 +107,13 @@ for dev in $DEVICES; do
     log="${OUT_DIR}/${dev}-${mode}.log"
     echo "--- Building pseudo-locale harness (${mode}) for ${dev} ---"
     # Compile at -l 0 so the SpyDc wrapper can intercept Graphics.Dc calls without modifying VoiceFace.mc.
-    run_ciq monkeyc -d "$dev" -f "${stage}/monkey.jungle" -o "$prg" -y "$DEV_KEY" -l 0 2>&1 | grep -v '^WARNING' || true
-    if [[ ! -f "$prg" ]]; then
+    build_log="${stage}/build-${mode}-${dev}.log"
+    if ! run_ciq monkeyc -d "$dev" -f "${stage}/monkey.jungle" -o "$prg" -y "$DEV_KEY" -l 0 >"$build_log" 2>&1; then
+      cat "$build_log" >&2
       echo "error: failed to build ${prg}" >&2
       exit 1
     fi
+    grep -v '^WARNING' "$build_log" || true
 
     echo "--- Running pseudo-locale harness (${mode}) on ${dev} ---"
     shots_dir="${OUT_DIR}/shots/${dev}-${mode}"

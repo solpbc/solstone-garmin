@@ -139,7 +139,13 @@ var PL_STATES = [
     ["mic-stopped-linked-details", 1, 0, 8, 0, 0, -2, 0, 1, 0],
     ["mic-stopped-unlinked-details", 1, 0, 8, 0, 0, -1, 0, 1, 0],
     ["quiet-phone-details", 1, 0, 0, 0, 180, 1860, 0, 1, 0],
-    ["unknown-both-details", 1, 0, 0, 0, -1, -2, 0, 1, 0]
+    ["unknown-both-details", 1, 0, 0, 0, -1, -2, 0, 1, 0],
+    ["active-quiet-phone-details", 1, 2, 0, 3912, 15, 3540, 0, 1, 0],
+    ["active-unlinked-details", 1, 2, 0, 3912, 15, -1, 0, 1, 0],
+    ["timeout-glance-held-details", 1, 0, 1, 0, 15, 3540, 0, 1, 1],
+    ["storage-full-unlinked-disc-details", 1, 0, 4, 0, 2160, -1, 0, 0, 0],
+    ["ended-unlinked-disc-details", 1, 0, 5, 0, 15, -1, 0, 0, 0],
+    ["mic-stopped-unlinked-disc-details", 1, 0, 8, 0, 15, -1, 0, 0, 0]
 ];
 
 class PseudoHarnessView extends WatchUi.View {
@@ -153,6 +159,7 @@ class PseudoHarnessView extends WatchUi.View {
 
     public function onShow() {
         _idx = 0;
+        System.println("PL_EXPECT_STATES " + PL_STATES.size());
         System.println("PL_STATE 0");
         WatchUi.requestUpdate();
         _timer = new Timer.Timer();
@@ -245,13 +252,13 @@ class PseudoHarnessView extends WatchUi.View {
                 expRow1 = Face.str(Rez.Strings.HeldOnWatch) + "\t" + f.heldText();
             }
             expRow2 = Face.str(Rez.Strings.PhoneCheckedIn) + "\t" + f.phoneText();
-            var canLink = (f.phoneAgoSec == -1) && !f.engaged() && (f.reason != Face.REASON_TIMEOUT_LAUNCH) && (f.reason != Face.REASON_MIC_PERMISSION);
+            var canLink = f.canLink();
             var link = canLink && f.phoneConnected;
             var step = (canLink && f.reason == Face.REASON_NO_PHONE) ? Face.str(Rez.Strings.StepNoPhoneLink) : f.nextStep();
             if (step != null) {
                 expBlock = step;
             }
-            if (canLink && !f.phoneConnected) {
+            if (canLink && !f.phoneConnected && f.reason == Face.REASON_NO_PHONE) {
                 expBlock = (expBlock.length() > 0 ? expBlock + " " : "") + Face.str(Rez.Strings.StepPhoneDisconnected);
             }
             if (step == null) {

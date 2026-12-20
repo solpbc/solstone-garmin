@@ -114,6 +114,10 @@ class FaceFacts {
         return phase == Face.PHASE_STARTING || phase == Face.PHASE_ACTIVE || phase == Face.PHASE_STOPPING;
     }
 
+    public function canLink() as Boolean {
+        return phoneAgoSec == -1 && !engaged() && reason != Face.REASON_TIMEOUT_LAUNCH && reason != Face.REASON_MIC_PERMISSION;
+    }
+
     public function control() as Number {
         if (reason == Face.REASON_TIMEOUT_LAUNCH && !engaged()) {
             return Face.CONTROL_NONE;
@@ -465,14 +469,14 @@ module FaceDraw {
         y += h / 90;
 
         var lines = [] as Array<String>;
-        var canLink = f.phoneAgoSec == -1 && !f.engaged() && f.reason != Face.REASON_TIMEOUT_LAUNCH && f.reason != Face.REASON_MIC_PERMISSION;
+        var canLink = f.canLink();
         var link = canLink && f.phoneConnected;
         // With the phone-link button below (or disconnected notice), the step needs only its first sentence.
         var step = canLink && f.reason == Face.REASON_NO_PHONE ? Face.str(Rez.Strings.StepNoPhoneLink) : f.nextStep();
         if (step != null) {
             lines.add(step);
         }
-        if (canLink && !f.phoneConnected) {
+        if (canLink && !f.phoneConnected && f.reason == Face.REASON_NO_PHONE) {
             lines.add(Face.str(Rez.Strings.StepPhoneDisconnected));
         }
         if (step == null) {

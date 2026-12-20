@@ -129,10 +129,13 @@ def parse_harness_log(log_path: Path) -> dict:
     meta = {}
     states = {}
     app_name = None
+    expected_states = None
     cur_id = None
     for raw_line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw_line.strip()
-        if line.startswith("PL_META "):
+        if line.startswith("PL_EXPECT_STATES "):
+            expected_states = int(line.split(None, 1)[1])
+        elif line.startswith("PL_META "):
             for kv in line[8:].split():
                 if "=" in kv:
                     k, v = kv.split("=", 1)
@@ -179,7 +182,7 @@ def parse_harness_log(log_path: Path) -> dict:
             })
         elif line.startswith("PL_END|") and cur_id is not None:
             cur_id = None
-    return {"meta": meta, "app_name": app_name, "states": states}
+    return {"meta": meta, "app_name": app_name, "expected_states": expected_states, "states": states}
 
 
 def text_bounds(dc_call: dict, w_screen: int) -> tuple[int, int, int, int]:
@@ -321,7 +324,28 @@ def check_geometry_for_state(st: dict, meta: dict) -> list[dict]:
                 "expected": st["expected_header"],
             })
 
-    # 5. Check pill() and control() expected texts actually rendered whole.
+    # 5. Check sub, rows, pill(), and control() expected texts actually rendered whole.
+    if st.get("expected_sub"):
+        sw = normalize_words(st["expected_sub"])
+        drawn_words = []
+        for c in calls:
+            drawn_words.extend(normalize_words(c["text"]))
+        n = len(sw)
+        if not any(drawn_words[i : i + n] == sw for i in range(len(drawn_words) - n + 1)):
+            issues.append({
+                "kind": "missing_sub",
+                "state": st["name"],
+                "expected": st["expected_sub"],
+            })
+    for row_key in ("expected_row1", "expected_row2"):
+        if st.get(row_key):
+            for piece in st[row_key].split("\t"):
+                if piece and not any(c["text"] == piece for c in calls):
+                    issues.append({
+                        "kind": f"missing_{row_key}",
+                        "state": st["name"],
+                        "expected": piece,
+                    })
     if st["expected_pill"]:
         drawn_joined = " ".join(c["text"] for c in calls)
         if not all(word in drawn_joined for word in normalize_words(st["expected_pill"])):
@@ -420,6 +444,18 @@ def check_unbracketed_for_state(st: dict) -> list[dict]:
             else:
                 consume_phrase(val, label, allow_prefix=(label == "block"))
 
+    # Also check the full pre-truncation expected_block in en-XA so a raw unlocalized
+    # trailing sentence pushed past maxY by +35% expansion cannot escape unflagged.
+    if st.get("expected_block"):
+        bad_full = strip_brackets_and_check(st["expected_block"])
+        if bad_full:
+            issues.append({
+                "state": st["name"],
+                "slot": "block.full",
+                "text": st["expected_block"],
+                "unbracketed": bad_full,
+            })
+
     # Check any remaining drawText calls individually (catches unexpected hardcoded literals!).
     for leftover in unconsumed:
         bad = strip_brackets_and_check(leftover["text"])
@@ -482,6 +518,19 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         parsed_en = parse_harness_log(en_log)
         parsed_xa = parse_harness_log(xa_log)
 
+        en_ids = set(parsed_en["states"].keys())
+        xa_ids = set(parsed_xa["states"].keys())
+        expected_n = parsed_en.get("expected_states") or parsed_xa.get("expected_states") or 0
+        state_count_errors = []
+        if expected_n <= 0:
+            state_count_errors.append("missing PL_EXPECT_STATES")
+        if len(en_ids) != expected_n:
+            state_count_errors.append(f"en states={len(en_ids)} != expected {expected_n}")
+        if len(xa_ids) != expected_n:
+            state_count_errors.append(f"en-XA states={len(xa_ids)} != expected {expected_n}")
+        if en_ids != xa_ids:
+            state_count_errors.append("en vs en-XA state id mismatch")
+
         en_geo_issues = []
         for st in parsed_en["states"].values():
             en_geo_issues.extend(check_geometry_for_state(st, parsed_en["meta"]))
@@ -498,6 +547,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         report["devices"][dev] = {
             "meta": parsed_en["meta"],
             "states_run": len(parsed_en["states"]),
+            "expected_states": expected_n,
+            "state_count_errors": state_count_errors,
             "missing_string_ids": missing_ids,
             "app_name_unbracketed": app_name_bad,
             "xa_unbracketed_runs": xa_unbracketed,
@@ -505,6 +556,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             "xa_expansion_diagnostics": xa_geo_issues,
         }
 
+        if state_count_errors:
+            report["strict_failures"].append(f"{dev}: state_count_errors={state_count_errors}")
         if missing_ids:
             report["strict_failures"].append(f"{dev}: missing_string_ids={missing_ids}")
         if app_name_bad:
