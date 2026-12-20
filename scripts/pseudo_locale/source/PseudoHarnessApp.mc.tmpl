@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 sol pbc
+
+import Toybox.Application;
+import Toybox.Graphics;
+import Toybox.Lang;
+import Toybox.System;
+import Toybox.Timer;
+import Toybox.WatchUi;
+
+// Escapes non-ASCII codepoints as \uXXXX so simulator stdout never replaces UTF-8 with '?'.
+function plEsc(s) {
+    var hex = "0123456789abcdef";
+    var chars = s.toCharArray();
+    var out = "";
+    for (var i = 0; i < chars.size(); i++) {
+        var c = chars[i];
+        var code = c.toNumber();
+        if (code == 92) {
+            out += "\\\\";
+        } else if (code >= 32 && code <= 126) {
+            out += c.toString();
+        } else if (code == 10) {
+            out += "\\n";
+        } else if (code == 9) {
+            out += "\\t";
+        } else {
+            out += "\\u"
+                + hex.substring((code >> 12) & 0xF, ((code >> 12) & 0xF) + 1)
+                + hex.substring((code >> 8) & 0xF, ((code >> 8) & 0xF) + 1)
+                + hex.substring((code >> 4) & 0xF, ((code >> 4) & 0xF) + 1)
+                + hex.substring(code & 0xF, (code & 0xF) + 1);
+        }
+    }
+    return out;
+}
+
+// Dev/test-only spy Graphics.Dc wrapper that forwards rendering to the real simulator Dc
+// while logging every drawText call and panel rectangle for fit and bracketing verification.
+class SpyDc {
+    private var _real;
+
+    public function initialize(real) {
+        _real = real;
+    }
+
+    private function fontName(font) {
+        if (font == Graphics.FONT_XTINY) { return "XTINY"; }
+        if (font == Graphics.FONT_TINY) { return "TINY"; }
+        if (font == Graphics.FONT_SMALL) { return "SMALL"; }
+        if (font == Graphics.FONT_MEDIUM) { return "MEDIUM"; }
+        if (font == Graphics.FONT_LARGE) { return "LARGE"; }
+        return "OTHER";
+    }
+
+    public function getWidth() { return _real.getWidth(); }
+    public function getHeight() { return _real.getHeight(); }
+    public function getFontHeight(font) { return _real.getFontHeight(font); }
+    public function getTextWidthInPixels(text, font) { return _real.getTextWidthInPixels(text, font); }
+    public function setColor(fg, bg) { _real.setColor(fg, bg); }
+    public function setPenWidth(w) { _real.setPenWidth(w); }
+    public function clear() { _real.clear(); }
+    public function setAntiAlias(on) {
+        if (_real has :setAntiAlias) {
+            _real.setAntiAlias(on);
+        }
+    }
+    public function fillPolygon(pts) { _real.fillPolygon(pts); }
+    public function drawLine(x1, y1, x2, y2) { _real.drawLine(x1, y1, x2, y2); }
+    public function fillCircle(x, y, r) { _real.fillCircle(x, y, r); }
+    public function drawCircle(x, y, r) { _real.drawCircle(x, y, r); }
+    public function drawArc(x, y, r, dir, s, e) { _real.drawArc(x, y, r, dir, s, e); }
+    public function drawRoundedRectangle(x, y, w, h, r) { _real.drawRoundedRectangle(x, y, w, h, r); }
+
+    public function fillRoundedRectangle(x, y, w, h, r) {
+        if (w > _real.getWidth() * 60 / 100 && h > _real.getHeight() * 50 / 100) {
+            System.println("PL_PANEL|" + x + "|" + y + "|" + w + "|" + h);
+        }
+        _real.fillRoundedRectangle(x, y, w, h, r);
+    }
+
+    public function drawText(x, y, font, text, justify) {
+        var tw = _real.getTextWidthInPixels(text, font);
+        var th = _real.getFontHeight(font);
+        System.println("PL_DRAW|" + x + "|" + y + "|" + tw + "|" + th + "|" + justify + "|" + fontName(font) + "|" + plEsc(text));
+        _real.drawText(x, y, font, text, justify);
+    }
+}
+
+class PseudoHarnessApp extends Application.AppBase {
+    public function initialize() {
+        AppBase.initialize();
+    }
+
+    public function getInitialView() {
+        return [new PseudoHarnessView()];
+    }
+}
+
+// [name, page(0=first, 1=details), phase, reason, elapsedSec, heldSec, phoneAgoSec, confirmStop, phoneConnected, launchBlockReason]
+var PL_STATES = [
+    ["ready-first", 0, 0, 0, 0, 0, 40, 0, 1, 0],
+    ["ready-details", 1, 0, 0, 0, 0, 120, 0, 1, 0],
+    ["no-phone-first", 0, 0, 9, 0, 0, -1, 0, 1, 0],
+    ["no-phone-details", 1, 0, 9, 0, 0, -1, 0, 1, 0],
+    ["no-phone-disconnected-details", 1, 0, 9, 0, 0, -1, 0, 0, 0],
+    ["starting-first", 0, 1, 0, 0, 0, -1, 0, 1, 0],
+    ["starting-details", 1, 1, 0, 0, 0, -1, 0, 1, 0],
+    ["starting-stalled-details", 1, 1, 3, 0, 0, 60, 0, 1, 0],
+    ["active-sec-first", 0, 2, 0, 45, 20, 20, 0, 1, 0],
+    ["active-sec-details", 1, 2, 0, 45, 20, 20, 0, 1, 0],
+    ["active-min-details", 1, 2, 0, 754, 120, 20, 0, 1, 0],
+    ["active-hr-details", 1, 2, 0, 3912, 120, 20, 0, 1, 0],
+    ["active-confirm-first", 0, 2, 0, 3912, 120, 20, 1, 1, 0],
+    ["active-stalled-first", 0, 2, 3, 3912, 29, 2700, 0, 1, 0],
+    ["active-stalled-details", 1, 2, 3, 3912, 29, 2700, 0, 1, 0],
+    ["active-full-details", 1, 2, 4, 2160, 2160, 2100, 0, 1, 0],
+    ["stopping-normal-details", 1, 3, 0, 600, 120, 20, 0, 1, 0],
+    ["stopping-full-details", 1, 3, 4, 2160, 2160, 2100, 0, 1, 0],
+    ["timeout-linked-first", 0, 0, 1, 0, 0, 40, 0, 1, 1],
+    ["timeout-linked-details", 1, 0, 1, 0, 0, 40, 0, 1, 1],
+    ["timeout-unlinked-details", 1, 0, 1, 0, 0, -1, 0, 1, 1],
+    ["timeout-post-install-first", 0, 0, 1, 0, 0, -1, 0, 1, 3],
+    ["timeout-post-install-details", 1, 0, 1, 0, 0, -1, 0, 1, 3],
+    ["mic-perm-linked-first", 0, 0, 2, 0, 0, 40, 0, 1, 0],
+    ["mic-perm-linked-details", 1, 0, 2, 0, 0, 40, 0, 1, 0],
+    ["mic-perm-unlinked-details", 1, 0, 2, 0, 0, -1, 0, 1, 0],
+    ["storage-full-linked-first", 0, 0, 4, 0, 2160, 3540, 0, 1, 0],
+    ["storage-full-linked-details", 1, 0, 4, 0, 2160, 3540, 0, 1, 0],
+    ["storage-full-unlinked-details", 1, 0, 4, 0, 2160, -1, 0, 1, 0],
+    ["ended-linked-first", 0, 0, 5, 0, 120, 7200, 0, 1, 0],
+    ["ended-linked-details", 1, 0, 5, 0, 120, 7200, 0, 1, 0],
+    ["ended-unlinked-details", 1, 0, 5, 0, 15, -1, 0, 1, 0],
+    ["phone-old-first", 0, 0, 6, 0, 60, 40, 0, 1, 0],
+    ["phone-old-details", 1, 0, 6, 0, 60, 40, 0, 1, 0],
+    ["watch-old-first", 0, 0, 7, 0, 60, 40, 0, 1, 0],
+    ["watch-old-details", 1, 0, 7, 0, 60, 40, 0, 1, 0],
+    ["mic-stopped-linked-first", 0, 0, 8, 0, 0, -2, 0, 1, 0],
+    ["mic-stopped-linked-details", 1, 0, 8, 0, 0, -2, 0, 1, 0],
+    ["mic-stopped-unlinked-details", 1, 0, 8, 0, 0, -1, 0, 1, 0],
+    ["quiet-phone-details", 1, 0, 0, 0, 180, 1860, 0, 1, 0],
+    ["unknown-both-details", 1, 0, 0, 0, -1, -2, 0, 1, 0]
+];
+
+class PseudoHarnessView extends WatchUi.View {
+    private var _idx as Number = -1;
+    private var _timer as Timer.Timer?;
+    private var _done as Boolean = false;
+
+    public function initialize() {
+        View.initialize();
+    }
+
+    public function onShow() {
+        _idx = 0;
+        System.println("PL_STATE 0");
+        WatchUi.requestUpdate();
+        _timer = new Timer.Timer();
+        _timer.start(method(:advance), 650, true);
+    }
+
+    public function advance() {
+        if (_done) {
+            return;
+        }
+        _idx += 1;
+        if (_idx >= PL_STATES.size()) {
+            _done = true;
+            if (_timer != null) {
+                _timer.stop();
+            }
+            System.println("PL_DONE");
+            return;
+        }
+        System.println("PL_STATE " + _idx);
+        WatchUi.requestUpdate();
+    }
+
+    private function controlLabel(kind) {
+        if (kind == Face.CONTROL_START) { return Face.str(Rez.Strings.Start); }
+        if (kind == Face.CONTROL_STOP) { return Face.str(Rez.Strings.Stop); }
+        if (kind == Face.CONTROL_CONFIRM) { return Face.str(Rez.Strings.PressAgainToStop); }
+        if (kind == Face.CONTROL_LINK) { return Face.str(Rez.Strings.OpenOnPhone); }
+        if (kind == Face.CONTROL_DETAILS) { return Face.str(Rez.Strings.Details); }
+        return "";
+    }
+
+    public function onUpdate(dc) {
+        if (_done || _idx < 0 || _idx >= PL_STATES.size()) {
+            return;
+        }
+        var w = dc.getWidth();
+        var h = dc.getHeight();
+        var rect = (System.getDeviceSettings().screenShape == System.SCREEN_SHAPE_RECTANGLE) ? 1 : 0;
+        if (_idx == 0) {
+            System.println("PL_META w=" + w + " h=" + h + " rect=" + rect + " mip=" + (Face.isMip() ? 1 : 0));
+            System.println("PL_APPNAME|" + plEsc(Face.str(Rez.Strings.AppName)));
+        }
+
+        var s = PL_STATES[_idx];
+        var f = new FaceFacts();
+        f.phase = s[2];
+        f.reason = s[3];
+        f.elapsedSec = s[4];
+        f.heldSec = s[5];
+        f.phoneAgoSec = s[6];
+        f.confirmStop = (s[7] == 1);
+        f.phoneConnected = (s[8] == 1);
+        f.launchBlockReason = s[9];
+
+        var page = (s[1] == 0) ? "first" : "details";
+        var expBlock = "";
+        var expPill = "";
+        var expHeader = "";
+        var expSub = "";
+        var expRow1 = "";
+        var expRow2 = "";
+        var expCtrl = "";
+
+        if (s[1] == 0) {
+            var p = f.pill();
+            if (p != null) { expPill = p; }
+            var ck = f.control();
+            if (ck == Face.CONTROL_NONE) {
+                var panelId = (f.launchBlockReason == VoiceProto.LAUNCH_FROM_POST_INSTALL)
+                    ? Rez.Strings.TimeoutPanelPostInstall : Rez.Strings.TimeoutPanel;
+                expBlock = Face.str(panelId);
+            } else {
+                expCtrl = controlLabel(ck);
+            }
+        } else {
+            var running = (f.phase == Face.PHASE_ACTIVE);
+            var starting = (f.phase == Face.PHASE_STARTING);
+            var stopping = (f.phase == Face.PHASE_STOPPING);
+            var activeAlert = f.engaged() && (f.reason == Face.REASON_MIC_STALLED || f.reason == Face.REASON_STORAGE_FULL);
+            var failed = (f.control() == Face.CONTROL_DETAILS) || (f.reason == Face.REASON_TIMEOUT_LAUNCH) || (!running && activeAlert);
+            expHeader = running ? Face.elapsedText(f.elapsedSec)
+                : (failed ? (f.pill() as String)
+                : (starting ? Face.str(Rez.Strings.Starting)
+                : (stopping ? Face.str(Rez.Strings.Stopping) : Face.str(Rez.Strings.Ready))));
+            if (running) {
+                expSub = activeAlert ? (f.pill() as String) : Face.str(Rez.Strings.Running);
+            }
+            if (f.engaged() || f.heldSec != 0) {
+                expRow1 = Face.str(Rez.Strings.HeldOnWatch) + "\t" + f.heldText();
+            }
+            expRow2 = Face.str(Rez.Strings.PhoneCheckedIn) + "\t" + f.phoneText();
+            var canLink = (f.phoneAgoSec == -1) && !f.engaged() && (f.reason != Face.REASON_TIMEOUT_LAUNCH) && (f.reason != Face.REASON_MIC_PERMISSION);
+            var link = canLink && f.phoneConnected;
+            var step = (canLink && f.reason == Face.REASON_NO_PHONE) ? Face.str(Rez.Strings.StepNoPhoneLink) : f.nextStep();
+            if (step != null) {
+                expBlock = step;
+            }
+            if (canLink && !f.phoneConnected) {
+                expBlock = (expBlock.length() > 0 ? expBlock + " " : "") + Face.str(Rez.Strings.StepPhoneDisconnected);
+            }
+            if (step == null) {
+                expBlock = f.engaged() ? Face.str(Rez.Strings.HopLine) : Face.fmt(Rez.Strings.HoldsAbout, (f.capSec / 60).toString());
+            }
+            if (link) {
+                expCtrl = controlLabel(Face.CONTROL_LINK);
+            }
+        }
+
+        // Always append a separator check so no blank trailing field collapses.
+        var escBlock = plEsc(expBlock);
+        System.println(
+            "PL_BEGIN|" + _idx + "|" + s[0] + "|" + page + "|" + escBlock + "|" + plEsc(expPill) + "|" +
+            plEsc(expHeader) + "|" + plEsc(expSub) + "|" + plEsc(expRow1) + "|" + plEsc(expRow2) + "|" + plEsc(expCtrl)
+        );
+
+        var style = Face.isMip() ? SunArc.STYLE_OUTLINE : SunArc.STYLE_FULL;
+        SunArc.draw(dc, style, 720.0f, [390.0f, 1170.0f]);
+        var spy = new SpyDc(dc);
+        if (s[1] == 0) {
+            FaceDraw.first(spy, f);
+        } else {
+            FaceDraw.details(spy, f);
+        }
+        System.println("PL_END|" + _idx);
+    }
+}

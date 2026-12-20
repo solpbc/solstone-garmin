@@ -24,7 +24,7 @@ ALL_DEVICES := \
 RELEASE_FLAGS := -r -O 3pz -l 3 -w
 DEBUG_FLAGS   := -O 2 -l 3 -w
 
-.PHONY: install build build-debug build-all package test format format-check ci clean
+.PHONY: install build build-debug build-all package test pseudo-locale format format-check ci clean
 
 $(BIN_DIR):
 	@mkdir -p $(BIN_DIR)
@@ -83,6 +83,9 @@ format-check:
 
 test: $(KEY_DEP) | $(BIN_DIR)
 	@CIQ_WRAPPER="$(CIQ_WRAPPER)" DEV_KEY="$(EFFECTIVE_KEY)" TEST_DEVICES="$(TEST_DEVICES)" scripts/run-sim-tests.sh
+
+pseudo-locale: $(KEY_DEP) | $(BIN_DIR)
+	@CIQ_WRAPPER="$(CIQ_WRAPPER)" DEV_KEY="$(EFFECTIVE_KEY)" scripts/pseudo-locale.sh --strict
 
 ci: format-check build-all test
 	@echo "CI PASSED (format + 23/23 zero-warning release builds + multi-watch simulator tests)."

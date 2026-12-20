@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 sol pbc
+
+import Toybox.Application;
+import Toybox.Lang;
+
+// Dev/test-only minimal stand-in for VoiceProto constants referenced by SunArc.mc / VoiceFace.mc.
+module VoiceProto {
+    const LAUNCH_OK = 0;
+    const LAUNCH_FROM_GLANCE = 1;
+    const LAUNCH_FROM_COMPLICATION = 2;
+    const LAUNCH_FROM_POST_INSTALL = 3;
+    const END_NONE = 0;
+    const END_USER_STOP = 1;
+    const END_STORAGE_FULL = 2;
+    const END_MIC_DENIED = 3;
+    const END_MIC_ERROR = 4;
+    const END_UNEXPECTED = 5;
+    const TZ_UNSET = 99999;
+    const HOLD_CAP_SEC = 2160;
+}
