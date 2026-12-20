@@ -18,6 +18,8 @@ module FaceSource {
         f.elapsedSec = start != null && now >= start ? now - start : 0;
         f.heldSec = snap.heldSec;
         f.capSec = snap.capSec;
+        f.phoneConnected = snap.phoneLink;
+        f.launchBlockReason = snap.launchBlockReason;
         f.confirmStop = confirmStop && engaged;
         f.phoneAgoSec = -1;
         if (snap.phoneLinked) {
@@ -154,9 +156,13 @@ class VoiceInputDelegate extends WatchUi.BehaviorDelegate {
         if (_ctrl.isTimeoutLaunch() && !_ctrl.isRecording()) {
             return true;
         }
-        // On the details page of a watch that has never reached the phone, enter sends the setup link there.
+        // On the details page of an unlinked watch, enter sends the setup link only when the button is live.
+        var snap = _ctrl.getSnapshot();
+        var facts = FaceSource.facts(snap, false);
         if (_view.isDetails() && !_ctrl.isRecording() && !_ctrl.isStarting() && !_ctrl.isPhoneLinked()) {
-            _ctrl.requestLinkPhone();
+            if (_ctrl.phoneConnected() && facts.reason != Face.REASON_MIC_PERMISSION) {
+                _ctrl.requestLinkPhone();
+            }
             return true;
         }
         if (_ctrl.isRecording() || _ctrl.isStarting()) {
@@ -165,14 +171,14 @@ class VoiceInputDelegate extends WatchUi.BehaviorDelegate {
                 _ctrl.toggleRecording();
                 WatchUi.requestUpdate();
             } else {
+                // Always show the "press again to stop" prompt on the first screen before stopping.
+                _view.showDetails(false);
                 _view.armConfirm();
             }
             return true;
         }
-        var end = _ctrl.lastEndReason();
-        if (!_view.isDetails() && (end == VoiceProto.END_UNEXPECTED || end == VoiceProto.END_MIC_DENIED
-                || end == VoiceProto.END_STORAGE_FULL || end == VoiceProto.END_MIC_ERROR)) {
-            // The control reads "details" after a failure: show what happened first.
+        if (!_view.isDetails() && facts.control() == Face.CONTROL_DETAILS) {
+            // The control reads "details" after a failure or full ring: show what happened first.
             _view.showDetails(true);
             return true;
         }

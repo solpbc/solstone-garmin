@@ -103,6 +103,8 @@ class FaceFacts {
     public var capSec as Number = 2160;
     // Seconds since the phone last confirmed something; -1 when it never has, -2 when it has but the time is unknown.
     public var phoneAgoSec as Number = -1;
+    public var phoneConnected as Boolean = true;
+    public var launchBlockReason as Number = VoiceProto.LAUNCH_OK;
     public var confirmStop as Boolean = false;
 
     public function initialize() {
@@ -145,7 +147,8 @@ class FaceFacts {
     // The details page's next step, or null.
     public function nextStep() as String? {
         switch (reason) {
-            case Face.REASON_TIMEOUT_LAUNCH: return Face.str(Rez.Strings.StepTimeout);
+            case Face.REASON_TIMEOUT_LAUNCH:
+                return Face.str(launchBlockReason == VoiceProto.LAUNCH_FROM_POST_INSTALL ? Rez.Strings.StepTimeoutPostInstall : Rez.Strings.StepTimeout);
             case Face.REASON_MIC_PERMISSION: return Face.str(Rez.Strings.StepMicPermission);
             case Face.REASON_MIC_STALLED: return Face.str(Rez.Strings.StepMicStalled);
             case Face.REASON_STORAGE_FULL: return Face.str(Rez.Strings.StepStorageFull);
@@ -224,10 +227,15 @@ module FaceDraw {
         return (2 * Math.sqrt(r * r - dy * dy)).toNumber() - margin * 2;
     }
 
+    function lineStep(lh as Number) as Number {
+        return Face.isMip() ? lh : (lh * 82) / 100;
+    }
+
     // Draws text centred, wrapped word by word to the screen's shape, from y down to at most maxY.
     // Returns the y below the last line drawn.
     function block(dc as Graphics.Dc, text as String, font as Graphics.FontType, color as Number, y as Number, maxY as Number, margin as Number) as Number {
         var lh = dc.getFontHeight(font);
+        var sy = lineStep(lh);
         var words = [] as Array<String>;
         var chars = text.toCharArray();
         var cur = "";
@@ -266,7 +274,7 @@ module FaceDraw {
             }
             if (line.length() > 0) {
                 dc.drawText(dc.getWidth() / 2, y, font, line, Graphics.TEXT_JUSTIFY_CENTER);
-                y += lh;
+                y += sy;
             }
             line = "";
             if (word == null) {
@@ -336,7 +344,7 @@ module FaceDraw {
             : (kind == Face.CONTROL_STOP ? Rez.Strings.Stop : (kind == Face.CONTROL_CONFIRM ? Rez.Strings.PressAgainToStop
             : (kind == Face.CONTROL_LINK ? Rez.Strings.OpenOnPhone : Rez.Strings.Details))));
         var th = dc.getFontHeight(font);
-        var bh = (dc.getFontHeight(Graphics.FONT_SMALL) * 17) / 10;
+        var bh = (kind == Face.CONTROL_LINK ? (th * 14) : (dc.getFontHeight(Graphics.FONT_SMALL) * 17)) / 10;
         var bw = textWidth(dc, label, font) + th * 2;
         var minW = (w * 46) / 100;
         if (bw < minW) {
@@ -382,23 +390,36 @@ module FaceDraw {
             var top = (h * 46) / 100;
             var pad = lh / 2;
             panel(dc, (w * 10) / 100, top - pad, (w * 80) / 100, lh * 4 + pad * 2, lh, Face.UNDERLAY);
-            block(dc, Face.str(Rez.Strings.TimeoutPanel), font, Face.CREAM, top, top + lh * 4, w / 8);
+            var panelId = f.launchBlockReason == VoiceProto.LAUNCH_FROM_POST_INSTALL ? Rez.Strings.TimeoutPanelPostInstall : Rez.Strings.TimeoutPanel;
+            block(dc, Face.str(panelId), font, Face.CREAM, top, top + lh * 4, w / 8);
             return;
         }
         control(dc, kind, (h * 66) / 100);
     }
 
-    // One fact as a centred line: the label quiet, the value bright.
-    function row(dc as Graphics.Dc, label as String, value as String, y as Number) as Void {
+    // One fact centred on a line when it fits inside the panel/chord, else stacked label over value.
+    function row(dc as Graphics.Dc, label as String, value as String, y as Number, margin as Number) as Number {
         var font = Graphics.FONT_XTINY;
-        var gap = dc.getFontHeight(font) / 3;
+        var lh = dc.getFontHeight(font);
+        var sy = lineStep(lh);
+        var gap = lh / 3;
         var lw = textWidth(dc, label, font);
         var vw = textWidth(dc, value, font);
-        var x = (dc.getWidth() - lw - gap - vw) / 2;
+        var avail = widthAt(dc, y, lh, margin);
+        if (lw + gap + vw <= avail) {
+            var x = (dc.getWidth() - lw - gap - vw) / 2;
+            dc.setColor(Face.CALM, Graphics.COLOR_TRANSPARENT);
+            dc.drawText(x, y, font, label, Graphics.TEXT_JUSTIFY_LEFT);
+            dc.setColor(Face.CREAM, Graphics.COLOR_TRANSPARENT);
+            dc.drawText(x + lw + gap, y, font, value, Graphics.TEXT_JUSTIFY_LEFT);
+            return y + sy;
+        }
+        var cx = dc.getWidth() / 2;
         dc.setColor(Face.CALM, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(x, y, font, label, Graphics.TEXT_JUSTIFY_LEFT);
+        dc.drawText(cx, y, font, label, Graphics.TEXT_JUSTIFY_CENTER);
         dc.setColor(Face.CREAM, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(x + lw + gap, y, font, value, Graphics.TEXT_JUSTIFY_LEFT);
+        dc.drawText(cx, y + sy, font, value, Graphics.TEXT_JUSTIFY_CENTER);
+        return y + sy * 2;
     }
 
     // Below the fold: the time running, what waits on the watch, the phone, the next step.
@@ -406,43 +427,53 @@ module FaceDraw {
         var w = dc.getWidth();
         var h = dc.getHeight();
         var rect = Face.isRect(dc);
-        var inset = rect ? w / 14 : w / 9;
-        var top = rect ? h / 12 : h / 13;
+        var inset = rect ? w / 14 : w / 12;
+        var top = rect ? h / 14 : h / 18;
         panel(dc, inset / 2, top, w - inset, h - top * 2, h / 10, Face.UNDERLAY);
 
-        var y = top + h / 45;
+        var margin = rect ? inset / 2 + w / 30 : inset / 2 + 2;
+        var rowMargin = rect ? inset / 2 + w / 40 : inset / 2 + 1;
+        var y = top + h / 90;
         var big = Graphics.FONT_MEDIUM;
         var running = f.phase == Face.PHASE_ACTIVE;
-        var failed = f.control() == Face.CONTROL_DETAILS || f.reason == Face.REASON_TIMEOUT_LAUNCH;
-        var header = running ? Face.elapsedText(f.elapsedSec) : (failed ? f.pill() as String : Face.str(Rez.Strings.Ready));
-        dc.setColor(running ? Face.CREAM : (failed ? Face.ALERT : Face.CALM), Graphics.COLOR_TRANSPARENT);
+        var starting = f.phase == Face.PHASE_STARTING;
+        var stopping = f.phase == Face.PHASE_STOPPING;
+        var activeAlert = f.engaged() && (f.reason == Face.REASON_MIC_STALLED || f.reason == Face.REASON_STORAGE_FULL);
+        var failed = f.control() == Face.CONTROL_DETAILS || f.reason == Face.REASON_TIMEOUT_LAUNCH || (!running && activeAlert);
+        var header = running ? Face.elapsedText(f.elapsedSec)
+            : (failed ? f.pill() as String
+            : (starting ? Face.str(Rez.Strings.Starting)
+            : (stopping ? Face.str(Rez.Strings.Stopping) : Face.str(Rez.Strings.Ready))));
+        var headerColor = running ? Face.CREAM : (failed ? Face.ALERT : ((starting || stopping) ? (Face.isMip() ? 0xFFAA55 : Face.LIVE) : Face.CALM));
         var hf = running ? big : Graphics.FONT_SMALL;
-        if (textWidth(dc, header, hf) > (w * 62) / 100) {
+        var headerAvail = widthAt(dc, y, dc.getFontHeight(hf), rowMargin);
+        if (textWidth(dc, header, hf) > headerAvail) {
             hf = Graphics.FONT_XTINY;
         }
-        dc.drawText(w / 2, y, hf, header, Graphics.TEXT_JUSTIFY_CENTER);
-        y += dc.getFontHeight(hf);
+        y = block(dc, header, hf, headerColor, y, h / 2, rowMargin);
         if (running) {
-            var sub = f.reason == Face.REASON_MIC_STALLED ? Face.str(Rez.Strings.PillMicStalled) : Face.str(Rez.Strings.Running);
-            dc.setColor(f.reason == Face.REASON_MIC_STALLED ? Face.ALERT : (Face.isMip() ? 0xFFAA55 : Face.LIVE), Graphics.COLOR_TRANSPARENT);
-            dc.drawText(w / 2, y, Graphics.FONT_XTINY, sub, Graphics.TEXT_JUSTIFY_CENTER);
-            y += dc.getFontHeight(Graphics.FONT_XTINY);
+            var sub = activeAlert ? f.pill() as String : Face.str(Rez.Strings.Running);
+            var subColor = activeAlert ? Face.ALERT : (Face.isMip() ? 0xFFAA55 : Face.LIVE);
+            y = block(dc, sub, Graphics.FONT_XTINY, subColor, y, h / 2, rowMargin);
         }
-        y += h / 50;
+        y += h / 90;
         // Nothing held and nothing running: the row would only say zero.
         if (f.engaged() || f.heldSec != 0) {
-            row(dc, Face.str(Rez.Strings.HeldOnWatch), f.heldText(), y);
-            y += dc.getFontHeight(Graphics.FONT_XTINY);
+            y = row(dc, Face.str(Rez.Strings.HeldOnWatch), f.heldText(), y, rowMargin);
         }
-        row(dc, Face.str(Rez.Strings.PhoneCheckedIn), f.phoneText(), y);
-        y += (dc.getFontHeight(Graphics.FONT_XTINY) * 115) / 100;
+        y = row(dc, Face.str(Rez.Strings.PhoneCheckedIn), f.phoneText(), y, rowMargin);
+        y += h / 90;
 
         var lines = [] as Array<String>;
-        var link = f.phoneAgoSec == -1 && !f.engaged();
-        // With the open-on-your-phone button below, the step needs only its first sentence.
-        var step = link && f.reason == Face.REASON_NO_PHONE ? Face.str(Rez.Strings.StepNoPhoneLink) : f.nextStep();
+        var canLink = f.phoneAgoSec == -1 && !f.engaged() && f.reason != Face.REASON_TIMEOUT_LAUNCH && f.reason != Face.REASON_MIC_PERMISSION;
+        var link = canLink && f.phoneConnected;
+        // With the phone-link button below (or disconnected notice), the step needs only its first sentence.
+        var step = canLink && f.reason == Face.REASON_NO_PHONE ? Face.str(Rez.Strings.StepNoPhoneLink) : f.nextStep();
         if (step != null) {
             lines.add(step);
+        }
+        if (canLink && !f.phoneConnected) {
+            lines.add(Face.str(Rez.Strings.StepPhoneDisconnected));
         }
         if (step == null) {
             lines.add(f.engaged() ? Face.str(Rez.Strings.HopLine) : Face.fmt(Rez.Strings.HoldsAbout, (f.capSec / 60).toString()));
@@ -452,14 +483,14 @@ module FaceDraw {
             text += (i > 0 ? "\n" : "") + lines[i];
         }
         var bottom = h - top;
+        var linkBh = (dc.getFontHeight(Graphics.FONT_XTINY) * 14) / 10;
+        var linkCy = rect ? (h - top - linkBh / 2 - h / 60) : (h - h / 9 - linkBh / 2);
         if (link) {
-            var bh = (dc.getFontHeight(Graphics.FONT_SMALL) * 17) / 10;
-            bottom = h - top - bh - h / 30;
+            bottom = linkCy - linkBh / 2 - h / 60;
         }
-        var margin = rect ? inset / 2 + w / 30 : w / 20;
         block(dc, text, Graphics.FONT_XTINY, Face.CALM, y, bottom, margin);
         if (link) {
-            control(dc, Face.CONTROL_LINK, h - top - (dc.getFontHeight(Graphics.FONT_SMALL) * 17) / 20 - h / 40);
+            control(dc, Face.CONTROL_LINK, linkCy);
         }
     }
 }

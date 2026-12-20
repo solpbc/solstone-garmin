@@ -4,6 +4,15 @@ all notable changes to `solstone-garmin` are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- on the details screen, long labels and values such as `under a minute` and `couldn't check` could clip at the screen edges, and long headings on round watches could clip near the top; rows now stack onto two lines and headings wrap to fit.
+- on round watches, longer recovery notes on the details screen could drop their last words; the full note now fits on the round watch sizes tested in Garmin's simulator.
+- the `open on your phone` button no longer appears when the app is opened in a way Garmin closes after about 2 minutes, when microphone access is needed, or while your phone is disconnected in Garmin Connect.
+- while a session is starting or stopping, the details screen now shows `starting` or `stopping` instead of `ready`, and shows `watch storage is full` if storage fills during a session.
+- when you open solstone right after installing from the Connect IQ Store, it now says it was opened after install and closes after about 2 minutes, instead of saying it was opened from a glance or a watch face.
+- when watch storage is full and the button reads `details`, pressing enter now opens details instead of trying to start a new session. pressing enter from the details screen while a session runs now returns to the first screen to show `press again to stop`.
+
 ## [1.2.2] - 2026-12-14
 
 ### Fixed
