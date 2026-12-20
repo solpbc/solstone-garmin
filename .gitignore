@@ -5,6 +5,8 @@ build/
 *.prg.debug.xml
 *.iq
 *.mir
+__pycache__/
+*.pyc
 
 # Signing keys and local environment
 *.der
