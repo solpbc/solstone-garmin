@@ -4,6 +4,10 @@ all notable changes to `solstone-garmin` are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- the app icon on your watch now shows the sun with an open center, so your watch's own background shows through the ring.
+
 ### Fixed
 
 - on the details screen, long labels and values such as `under a minute` and `couldn't check` could clip at the screen edges, and long headings on round watches could clip near the top; rows now stack onto two lines and headings wrap to fit.
