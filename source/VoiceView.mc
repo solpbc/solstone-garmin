@@ -103,10 +103,11 @@ class VoiceView extends WatchUi.View {
         return s;
     }
 
-    // True when a redraw would change the screen.
+    // True when a redraw would change the screen. A dimmed screen always counts: the watch can dim
+    // before it tells the app, and the full face must not stay up.
     public function isStale() as Boolean {
         var drawn = _drawn;
-        if (drawn == null) {
+        if (drawn == null || style() == SunArc.STYLE_DIM) {
             return true;
         }
         var snap = _ctrl.getSnapshot();
