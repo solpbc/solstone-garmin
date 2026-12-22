@@ -34,10 +34,10 @@ module Face {
     enum Control {
         CONTROL_NONE = 0,
         CONTROL_START = 1,
-        CONTROL_STOP = 2,
-        CONTROL_CONFIRM = 3,
-        CONTROL_DETAILS = 4,
-        CONTROL_LINK = 5
+        CONTROL_LOCK = 2,
+        CONTROL_STOP = 3,
+        CONTROL_UNLOCK = 4,
+        CONTROL_DETAILS = 5
     }
 
     // Usage tokens for the watch face (dark watch roles over the sun).
@@ -49,9 +49,13 @@ module Face {
     const UNDERLAY = 0x2E241C;
     const ORANGE = 0xE8913A;
     const INK = 0x1A1A1A;
+    // A control that is off: its fill, its edge, and its label when inert or only touch is off.
+    const OFF_FILL = 0x191410;
+    const OFF_EDGE = 0x4A433B;
+    const OFF_INK = 0x7A7269;
+    const LOCKED_INK = 0xC4BEB7;
 
-    // Two-button watches have only enter and back; their enter key sits on the right edge.
-    function isRect(dc as Graphics.Dc) as Boolean {
+    function isRect() as Boolean {
         return System.getDeviceSettings().screenShape == System.SCREEN_SHAPE_RECTANGLE;
     }
 
@@ -105,7 +109,8 @@ class FaceFacts {
     public var phoneAgoSec as Number = -1;
     public var phoneConnected as Boolean = true;
     public var launchBlockReason as Number = VoiceProto.LAUNCH_OK;
-    public var confirmStop as Boolean = false;
+    // Touch is off for now, by the owner's choice; only ever true during a session.
+    public var touchLocked as Boolean = false;
 
     public function initialize() {
     }
@@ -118,18 +123,49 @@ class FaceFacts {
         return phoneAgoSec == -1 && !engaged() && reason != Face.REASON_TIMEOUT_LAUNCH && reason != Face.REASON_MIC_PERMISSION;
     }
 
-    public function control() as Number {
+    // The setup link's button on the details page.
+    public function linkLive() as Boolean {
+        return canLink() && phoneConnected;
+    }
+
+    // Something ended the last session, or will stop the next: read about it before starting.
+    public function needsReading() as Boolean {
+        return !engaged() && (reason == Face.REASON_ENDED || reason == Face.REASON_STORAGE_FULL
+            || reason == Face.REASON_MIC_PERMISSION || reason == Face.REASON_MIC_STOPPED);
+    }
+
+    // Starting or running, and not yet stopping.
+    private function live() as Boolean {
+        return phase == Face.PHASE_STARTING || phase == Face.PHASE_ACTIVE;
+    }
+
+    // The upper control, beside the enter key.
+    public function top() as Number {
         if (reason == Face.REASON_TIMEOUT_LAUNCH && !engaged()) {
             return Face.CONTROL_NONE;
         }
-        if (engaged()) {
-            return confirmStop ? Face.CONTROL_CONFIRM : Face.CONTROL_STOP;
+        if (live()) {
+            return touchLocked ? Face.CONTROL_DETAILS : Face.CONTROL_LOCK;
         }
-        if (reason == Face.REASON_ENDED || reason == Face.REASON_STORAGE_FULL || reason == Face.REASON_MIC_PERMISSION
-                || reason == Face.REASON_MIC_STOPPED) {
-            return Face.CONTROL_DETAILS;
+        return needsReading() ? Face.CONTROL_DETAILS : Face.CONTROL_START;
+    }
+
+    // The lower control, beside the back key.
+    public function bottom() as Number {
+        if (reason == Face.REASON_TIMEOUT_LAUNCH && !engaged()) {
+            return Face.CONTROL_NONE;
         }
-        return Face.CONTROL_START;
+        return live() && touchLocked ? Face.CONTROL_UNLOCK : Face.CONTROL_STOP;
+    }
+
+    // Whether the control's key does what its label says. Stop has nothing to stop until a session runs.
+    public function keyLive(isTop as Boolean) as Boolean {
+        return live() || (isTop && !engaged() && top() != Face.CONTROL_NONE);
+    }
+
+    // Whether a tap does it too.
+    public function pillLive(isTop as Boolean) as Boolean {
+        return keyLive(isTop) && !touchLocked;
     }
 
     // The first screen's attention pill, or null when nothing needs the owner.
@@ -148,6 +184,10 @@ class FaceFacts {
         return null;
     }
 
+    public function quietPhone() as Boolean {
+        return heldSec > 0 && phoneAgoSec > 1800;
+    }
+
     // The details page's next step, or null.
     public function nextStep() as String? {
         switch (reason) {
@@ -162,9 +202,9 @@ class FaceFacts {
             case Face.REASON_MIC_STOPPED: return Face.str(Rez.Strings.StepMicStopped);
         }
         if (phoneAgoSec == -1) {
-            return Face.str(Rez.Strings.StepNoPhone);
+            return Face.str(touchLocked ? Rez.Strings.StepNoPhoneLink : Rez.Strings.StepNoPhone);
         }
-        if (heldSec > 0 && phoneAgoSec > 1800) {
+        if (quietPhone()) {
             return Face.str(Rez.Strings.StepQuietPhone);
         }
         return null;
@@ -217,7 +257,7 @@ module FaceDraw {
     // How wide a line may be at height y: the chord of a round screen, less a margin.
     function widthAt(dc as Graphics.Dc, y as Number, lineH as Number, margin as Number) as Number {
         var w = dc.getWidth();
-        if (Face.isRect(dc)) {
+        if (Face.isRect()) {
             return w - margin * 2;
         }
         var r = w / 2;
@@ -336,59 +376,118 @@ module FaceDraw {
         }
     }
 
-    // The one control, and a tick at the enter key so a button press reads as the same act.
-    function control(dc as Graphics.Dc, kind as Number, cy as Number) as Void {
-        if (kind == Face.CONTROL_NONE) {
-            return;
+    // Where a control sits: [pill left, pill top, pill width, pill height, centre y, rim x, rim thickness].
+    // The rim highlight lies along the glass beside the control's key; a stem joins it to the pill.
+    function keycap(w as Number, h as Number, isTop as Boolean) as Array<Number> {
+        var rect = Face.isRect();
+        var cy = (h * (rect ? (isTop ? 265 : 735) : (isTop ? 285 : 715))) / 1000;
+        var rim = (w * 32) / 1000;
+        if (rim < 6) {
+            rim = 6;
         }
+        var rimX = w - rim / 2 - 1;
+        if (!rect) {
+            var r = rimRadius(w, rim);
+            var dy = cy - h / 2;
+            rimX = w / 2 + Math.sqrt(r * r - dy * dy).toNumber();
+        }
+        var left = (w * (rect ? 140 : 175)) / 1000;
+        var bh = (h * 18) / 100;
+        return [left, cy - bh / 2, rimX - (w * 105) / 1000 - left, bh, cy, rimX, rim];
+    }
+
+    function rimRadius(w as Number, rim as Number) as Number {
+        return w / 2 - (rim * 55) / 100;
+    }
+
+    // A tap counts from the pill's left edge to the edge of the glass.
+    function hitsPill(isTop as Boolean, x as Number, y as Number) as Boolean {
+        var ds = System.getDeviceSettings();
+        var k = keycap(ds.screenWidth, ds.screenHeight, isTop);
+        return x >= k[0] && y >= k[1] && y <= k[1] + k[3];
+    }
+
+    function label(control as Number) as String {
+        switch (control) {
+            case Face.CONTROL_START: return Face.str(Rez.Strings.Start);
+            case Face.CONTROL_LOCK: return Face.str(Rez.Strings.Lock);
+            case Face.CONTROL_STOP: return Face.str(Rez.Strings.Stop);
+            case Face.CONTROL_UNLOCK: return Face.str(Rez.Strings.Unlock);
+            case Face.CONTROL_DETAILS: return Face.str(Rez.Strings.Details);
+        }
+        return "";
+    }
+
+    // One of the two controls. Orange is live and grey is off, said twice: the pill for the
+    // touchscreen, the stem and rim for the key beside it.
+    function control(dc as Graphics.Dc, f as FaceFacts, isTop as Boolean) as Void {
         var w = dc.getWidth();
         var h = dc.getHeight();
-        var font = (kind == Face.CONTROL_CONFIRM || kind == Face.CONTROL_LINK) ? Graphics.FONT_XTINY : Graphics.FONT_SMALL;
-        var label = Face.str(kind == Face.CONTROL_START ? Rez.Strings.Start
-            : (kind == Face.CONTROL_STOP ? Rez.Strings.Stop : (kind == Face.CONTROL_CONFIRM ? Rez.Strings.PressAgainToStop
-            : (kind == Face.CONTROL_LINK ? Rez.Strings.OpenOnPhone : Rez.Strings.Details))));
-        var th = dc.getFontHeight(font);
-        var bh = (kind == Face.CONTROL_LINK ? (th * 14) : (dc.getFontHeight(Graphics.FONT_SMALL) * 17)) / 10;
-        var bw = textWidth(dc, label, font) + th * 2;
-        var minW = (w * 46) / 100;
-        if (bw < minW) {
-            bw = minW;
-        }
-        var bright = kind == Face.CONTROL_START || kind == Face.CONTROL_LINK;
-        var fill = bright ? Face.ORANGE : Face.UNDERLAY;
-        var ink = bright ? Face.INK : Face.CREAM;
-        roundRect(dc, (w - bw) / 2, cy - bh / 2, bw, bh, fill);
-        if (kind == Face.CONTROL_CONFIRM) {
-            dc.setColor(Face.CREAM, Graphics.COLOR_TRANSPARENT);
-            dc.setPenWidth(2);
-            dc.drawRoundedRectangle((w - bw) / 2, cy - bh / 2, bw, bh, bh / 2);
-            dc.setPenWidth(1);
-        }
-        dc.setColor(ink, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(w / 2, cy, font, label, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        var mip = Face.isMip();
+        var k = keycap(w, h, isTop);
+        var right = k[0] + k[2];
+        var rim = k[6];
+        var edge = mip ? 0x555555 : Face.OFF_EDGE;
+        var keyLive = f.keyLive(isTop);
+        var pillLive = f.pillLive(isTop);
 
-        // The enter key: about two o'clock on round watches, the upper right edge on the rectangle.
-        var tick = bright ? Face.ORANGE : Face.CREAM;
-        dc.setColor(tick, Graphics.COLOR_TRANSPARENT);
-        if (Face.isRect(dc)) {
-            dc.fillRoundedRectangle(w - 6, (h * 20) / 100, 6, (h * 10) / 100, 3);
+        dc.setColor(keyLive ? Face.ORANGE : edge, Graphics.COLOR_TRANSPARENT);
+        var stem = (h * 28) / 1000;
+        if (stem < 5) {
+            stem = 5;
+        }
+        dc.fillRectangle(right - 4, k[4] - stem / 2, k[5] - right + 4, stem);
+        if (Face.isRect()) {
+            var tall = (h * 21) / 100;
+            dc.fillRoundedRectangle(w - rim - 1, k[4] - tall / 2, rim, tall, rim / 2);
         } else {
-            dc.setPenWidth(w / 60 + 2);
-            dc.drawArc(w / 2, h / 2, w / 2 - w / 90 - 2, Graphics.ARC_COUNTER_CLOCKWISE, 22, 38);
+            var r = rimRadius(w, rim);
+            var from = isTop ? 14 : 322;
+            dc.setPenWidth(rim);
+            dc.drawArc(w / 2, h / 2, r, Graphics.ARC_COUNTER_CLOCKWISE, from, from + 24);
+            dc.setPenWidth(1);
+            for (var i = 0; i < 2; i++) {
+                var a = Math.toRadians(from + 24 * i);
+                dc.fillCircle(w / 2 + (r * Math.cos(a)).toNumber(), h / 2 - (r * Math.sin(a)).toNumber(), rim / 2 - 1);
+            }
+        }
+
+        dc.setColor(pillLive ? Face.ORANGE : (mip ? 0x000000 : Face.OFF_FILL), Graphics.COLOR_TRANSPARENT);
+        dc.fillRoundedRectangle(k[0], k[1], k[2], k[3], k[3] / 2);
+        if (!pillLive) {
+            dc.setColor(edge, Graphics.COLOR_TRANSPARENT);
+            dc.setPenWidth(w < 280 ? 2 : 3);
+            dc.drawRoundedRectangle(k[0], k[1], k[2], k[3], k[3] / 2);
             dc.setPenWidth(1);
         }
+        var ink = pillLive ? Face.INK : (mip ? 0xAAAAAA : (keyLive ? Face.LOCKED_INK : Face.OFF_INK));
+        dc.setColor(ink, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(k[0] + k[2] / 2, k[4], Graphics.FONT_SMALL, label(isTop ? f.top() : f.bottom()),
+            Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+    }
+
+    // Says touch is off, on a black strip so the sun behind never crosses the words.
+    function lockedLabel(dc as Graphics.Dc, cy as Number) as Void {
+        var w = dc.getWidth();
+        var font = Graphics.FONT_XTINY;
+        var text = Face.str(Rez.Strings.TouchscreenLocked);
+        var th = dc.getFontHeight(font);
+        var bw = textWidth(dc, text, font) + th / 2;
+        dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
+        dc.fillRoundedRectangle((w - bw) / 2, cy - th / 2, bw, th, th / 4);
+        dc.setColor(Face.CALM, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(w / 2, cy, font, text, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
     }
 
     function first(dc as Graphics.Dc, f as FaceFacts) as Void {
         var h = dc.getHeight();
         var w = dc.getWidth();
         var p = f.pill();
-        if (p != null) {
-            pill(dc, p, (h * 32) / 100);
-        }
-        var kind = f.control();
-        if (kind == Face.CONTROL_NONE) {
+        if (f.top() == Face.CONTROL_NONE) {
             // Opened in a way Garmin closes after about two minutes: say so under the pill.
+            if (p != null) {
+                pill(dc, p, (h * 32) / 100);
+            }
             var font = Graphics.FONT_XTINY;
             var lh = dc.getFontHeight(font);
             var top = (h * 46) / 100;
@@ -398,7 +497,45 @@ module FaceDraw {
             block(dc, Face.str(panelId), font, Face.CREAM, top, top + lh * 4, w / 8);
             return;
         }
-        control(dc, kind, (h * 66) / 100);
+        control(dc, f, true);
+        control(dc, f, false);
+        if (f.touchLocked) {
+            // Centred, or just above the upper control when an attention pill has the centre.
+            lockedLabel(dc, p == null ? h / 2 : keycap(w, h, true)[1] - dc.getFontHeight(Graphics.FONT_XTINY) / 2 - h / 90);
+        }
+        if (p != null) {
+            pill(dc, p, h / 2);
+        }
+    }
+
+    // The setup link's button at the foot of the details page.
+    function linkHeight() as Number {
+        return (Graphics.getFontHeight(Graphics.FONT_XTINY) * 14) / 10;
+    }
+
+    function linkTop(h as Number) as Number {
+        return h - linkHeight() / 2 * 2 - (Face.isRect() ? h / 14 + h / 60 : h / 9);
+    }
+
+    // The foot of the page holds nothing else, so the whole strip counts.
+    function hitsLink(y as Number) as Boolean {
+        return y >= linkTop(System.getDeviceSettings().screenHeight);
+    }
+
+    function linkButton(dc as Graphics.Dc) as Void {
+        var w = dc.getWidth();
+        var font = Graphics.FONT_XTINY;
+        var text = Face.str(Rez.Strings.OpenOnPhone);
+        var bh = linkHeight();
+        var bw = textWidth(dc, text, font) + dc.getFontHeight(font) * 2;
+        var minW = (w * 46) / 100;
+        if (bw < minW) {
+            bw = minW;
+        }
+        var y = linkTop(dc.getHeight());
+        roundRect(dc, (w - bw) / 2, y, bw, bh, Face.ORANGE);
+        dc.setColor(Face.INK, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(w / 2, y + bh / 2, font, text, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
     }
 
     // One fact centred on a line when it fits inside the panel/chord, else stacked label over value.
@@ -430,7 +567,7 @@ module FaceDraw {
     function details(dc as Graphics.Dc, f as FaceFacts) as Void {
         var w = dc.getWidth();
         var h = dc.getHeight();
-        var rect = Face.isRect(dc);
+        var rect = Face.isRect();
         var inset = rect ? w / 14 : w / 12;
         var top = rect ? h / 14 : h / 18;
         panel(dc, inset / 2, top, w - inset, h - top * 2, h / 10, Face.UNDERLAY);
@@ -438,12 +575,17 @@ module FaceDraw {
         var margin = rect ? inset / 2 + w / 30 : inset / 2 + 2;
         var rowMargin = rect ? inset / 2 + w / 40 : inset / 2 + 1;
         var y = top + h / 90;
+        // Locked, the line under the time takes two rows on a small screen, so the time gives some up.
+        // The longest step needs a little more.
         var big = Graphics.FONT_MEDIUM;
+        if (f.touchLocked && w < 300) {
+            big = f.quietPhone() && f.reason == Face.REASON_NONE ? Graphics.FONT_XTINY : Graphics.FONT_SMALL;
+        }
         var running = f.phase == Face.PHASE_ACTIVE;
         var starting = f.phase == Face.PHASE_STARTING;
         var stopping = f.phase == Face.PHASE_STOPPING;
         var activeAlert = f.engaged() && (f.reason == Face.REASON_MIC_STALLED || f.reason == Face.REASON_STORAGE_FULL);
-        var failed = f.control() == Face.CONTROL_DETAILS || f.reason == Face.REASON_TIMEOUT_LAUNCH || (!running && activeAlert);
+        var failed = f.needsReading() || f.reason == Face.REASON_TIMEOUT_LAUNCH || (!running && activeAlert);
         var header = running ? Face.elapsedText(f.elapsedSec)
             : (failed ? f.pill() as String
             : (starting ? Face.str(Rez.Strings.Starting)
@@ -456,9 +598,11 @@ module FaceDraw {
         }
         y = block(dc, header, hf, headerColor, y, h / 2, rowMargin);
         if (running) {
-            var sub = activeAlert ? f.pill() as String : Face.str(Rez.Strings.Running);
+            var sub = activeAlert ? f.pill() as String : Face.str(f.touchLocked ? Rez.Strings.RunningLocked : Rez.Strings.Running);
             var subColor = activeAlert ? Face.ALERT : (Face.isMip() ? 0xFFAA55 : Face.LIVE);
             y = block(dc, sub, Graphics.FONT_XTINY, subColor, y, h / 2, rowMargin);
+        } else if (starting && f.touchLocked && !failed) {
+            y = block(dc, Face.str(Rez.Strings.TouchscreenLocked), Graphics.FONT_XTINY, headerColor, y, h / 2, rowMargin);
         }
         y += h / 90;
         // Nothing held and nothing running: the row would only say zero.
@@ -470,7 +614,7 @@ module FaceDraw {
 
         var lines = [] as Array<String>;
         var canLink = f.canLink();
-        var link = canLink && f.phoneConnected;
+        var link = f.linkLive();
         // With the phone-link button below (or disconnected notice), the step needs only its first sentence.
         var step = canLink && f.reason == Face.REASON_NO_PHONE ? Face.str(Rez.Strings.StepNoPhoneLink) : f.nextStep();
         if (step != null) {
@@ -487,14 +631,12 @@ module FaceDraw {
             text += (i > 0 ? "\n" : "") + lines[i];
         }
         var bottom = h - top;
-        var linkBh = (dc.getFontHeight(Graphics.FONT_XTINY) * 14) / 10;
-        var linkCy = rect ? (h - top - linkBh / 2 - h / 60) : (h - h / 9 - linkBh / 2);
         if (link) {
-            bottom = linkCy - linkBh / 2 - h / 60;
+            bottom = linkTop(h) - h / 60;
         }
         block(dc, text, Graphics.FONT_XTINY, Face.CALM, y, bottom, margin);
         if (link) {
-            control(dc, Face.CONTROL_LINK, linkCy);
+            linkButton(dc);
         }
     }
 }

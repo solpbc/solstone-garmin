@@ -14,7 +14,6 @@ import Toybox.WatchUi;
 // Owns the single 250ms master Timer, Storage ring, Audio.Capture engine, FG half-duplex transport,
 // session end-reason persistence, and read-only view state seam.
 class VoiceController {
-    private const BACK_CONFIRM_MS as Number = 1500;
     private const COMPANION_LINK_URL as String = "https://go.solstone.app/garmin";
 
     private var _launchBlockReason as Number;
@@ -27,11 +26,11 @@ class VoiceController {
     private var _sessionStartEpoch as Number = 0;
     private var _stopping as Boolean = false;
     private var _batStartPct as Number = 0;
-    private var _backArmMs as Number = 0;
     private var _uiTick as Number = 0;
     private var _highPower as Boolean = true;
     private var _phoneRegistered as Boolean = false;
     private var _touchDisabled as Boolean = false;
+    private var _view as WeakReference?; // the view already holds this controller
     private var _lastEndReason as Number = VoiceProto.END_NONE;
     private var _lastEndEpoch as Number = 0;
     private var _phoneProtoVer as Number = -1;
@@ -86,6 +85,7 @@ class VoiceController {
 
     public function createInitialView() as [WatchUi.Views] or [WatchUi.Views, WatchUi.InputDelegates] {
         var view = new VoiceView(self);
+        _view = view.weak();
         return [view, new VoiceInputDelegate(self, view)];
     }
 
@@ -170,7 +170,7 @@ class VoiceController {
     }
 
     public function stop() as Void {
-        if (_capture.isRecording()) {
+        if (_capture.isRecording() && !_stopping) {
             stopRecording(VoiceProto.END_USER_STOP);
         }
     }
@@ -178,12 +178,6 @@ class VoiceController {
     public function setTouchLock(locked as Boolean) as Void {
         setTouchEnabled(!locked);
         requestUiRefresh();
-    }
-
-    public function toggleTouchLock() as Boolean {
-        setTouchEnabled(_touchDisabled);
-        requestUiRefresh();
-        return _touchDisabled;
     }
 
     // Read-only state seam for WatchUi View / Glance / Complication layers
@@ -222,10 +216,6 @@ class VoiceController {
         return 0;
     }
 
-    public function isBackConfirmArmed() as Boolean {
-        return (_backArmMs != 0) && ((System.getTimer() - _backArmMs) < BACK_CONFIRM_MS);
-    }
-
     public function elapsedSec() as Number {
         if (!_capture.isRecording() || _sessionStartMs == 0) {
             return 0;
@@ -256,40 +246,19 @@ class VoiceController {
         return false;
     }
 
-    public function toggleRecording() as Void {
-        if (_launchBlockReason != VoiceProto.LAUNCH_OK) {
-            return;
-        }
-        if (_capture.isRecording()) {
-            stopRecording(VoiceProto.END_USER_STOP);
-        } else {
-            startRecording();
-        }
-    }
-
-    // Returns true if BACK press was consumed (double-press guard while recording)
-    public function handleBackPress() as Boolean {
-        if (!_capture.isRecording()) {
-            return false;
-        }
-        var now = System.getTimer();
-        if (_backArmMs != 0 && (now - _backArmMs) < BACK_CONFIRM_MS) {
-            _backArmMs = 0;
-            stopRecording(VoiceProto.END_USER_STOP);
-            return false;
-        }
-        _backArmMs = now;
-        requestUiRefresh();
-        return true;
-    }
-
     public function onAppInactive() as Void {
         _capture.onAppInactive();
         requestUiRefresh();
     }
 
     public function onAppActive() as Void {
+        var wasRecording = _capture.isRecording();
         _capture.onAppActive();
+        if (wasRecording && !_capture.isRecording()) {
+            // The microphone did not come back: end the session here, which also turns touch back on.
+            finalizeStoppedSession(_capture.stopEndReason());
+            return;
+        }
         requestUiRefresh();
     }
 
@@ -311,7 +280,6 @@ class VoiceController {
         _sessionStartEpoch = Time.now().value();
         _stopping = false;
         _batStartPct = System.getSystemStats().battery.toNumber();
-        _backArmMs = 0;
 
         // Monotonic segment id persisted across restarts/crashes (never reuse a crashed segId)
         var nextSeg = 1;
@@ -321,7 +289,6 @@ class VoiceController {
         }
 
         configureForegroundBindings();
-        setTouchEnabled(false);
 
         var started = _capture.startSession(nextSeg);
         if (started) {
@@ -332,7 +299,6 @@ class VoiceController {
             // drain whenever waiting slabs remain after the app closes.
         } else {
             _sessionStartEpoch = 0;
-            setTouchEnabled(true);
             var reason = _capture.stopEndReason();
             recordEndReason((reason != VoiceProto.END_NONE) ? reason : VoiceProto.END_MIC_DENIED);
         }
@@ -355,7 +321,6 @@ class VoiceController {
     private function finalizeStoppedSession(reason as Number) as Void {
         _stopping = false;
         _sessionStartEpoch = 0;
-        _backArmMs = 0;
         setTouchEnabled(true);
         recordEndReason(reason);
         _ring.persistFgMeta(0, _capture.segId(), _capture.segEpoch());
@@ -442,6 +407,10 @@ class VoiceController {
                 _touchDisabled = !enabled;
             }
         } catch (_) {}
+        if (enabled) {
+            // Even if the watch refused: back must go on to stop, not try to unlock again.
+            _touchDisabled = false;
+        }
     }
 
     // Strictly RAM-only inside BLE PhoneAppMessage callback: ZERO Storage I/O and ZERO Storage.clearValues() here.
@@ -527,8 +496,17 @@ class VoiceController {
     }
 
     public function onDisplayModeChanged() as Void {
-        _highPower = isDisplayHighPower();
-        if (_highPower) {
+        applyHighPower(isDisplayHighPower());
+    }
+
+    public function applyHighPower(high as Boolean) as Void {
+        _highPower = high;
+        var ref = _view;
+        var view = ref != null ? ref.get() as VoiceView? : null;
+        if (view != null) {
+            view.onPowerChanged(high);
+        }
+        if (high) {
             WatchUi.requestUpdate();
         }
     }
@@ -651,6 +629,12 @@ class VoiceController {
             disarmBackgroundTemporal();
         }
         VoiceProto.vlog("SV FG stop pending=" + _ring.pendingCount() + " maxW=" + _ring.writeMaxMs() + "ms");
+    }
+
+    (:debug)
+    public function testUseHardware(capture as VoiceCaptureEngine, tx as VoiceTransport) as Void {
+        _capture = capture;
+        _tx = tx;
     }
 
     (:debug)

@@ -7,6 +7,7 @@ import Toybox.Lang;
 import Toybox.System;
 import Toybox.Test;
 import Toybox.Time;
+import Toybox.WatchUi;
 
 // Automated Connect IQ Run No Evil unit test suite (--unit-test only; stripped from release builds)
 
@@ -253,19 +254,19 @@ function testLaunchBlockGuards(logger as Test.Logger) as Boolean {
     var cGlance = new VoiceController(VoiceProto.LAUNCH_FROM_GLANCE);
     Test.assert(cGlance.isTimeoutLaunch());
     Test.assertEqual(cGlance.launchBlockReason(), VoiceProto.LAUNCH_FROM_GLANCE);
-    cGlance.toggleRecording();
+    cGlance.start();
     Test.assert(!cGlance.isRecording());
     cGlance.testStopTimer();
 
     var cComp = new VoiceController(VoiceProto.LAUNCH_FROM_COMPLICATION);
     Test.assert(cComp.isTimeoutLaunch());
-    cComp.toggleRecording();
+    cComp.start();
     Test.assert(!cComp.isRecording());
     cComp.testStopTimer();
 
     var cPost = new VoiceController(VoiceProto.LAUNCH_FROM_POST_INSTALL);
     Test.assert(cPost.isTimeoutLaunch());
-    cPost.toggleRecording();
+    cPost.start();
     Test.assert(!cPost.isRecording());
     cPost.testStopTimer();
 
@@ -442,6 +443,280 @@ function testFaceKeyTzPointAndSnapshot(logger as Test.Logger) as Boolean {
 
     Storage.clearValues();
     logger.debug("K_FACE (-4), tz point ACK, and VoiceSnapshot seam verified");
+    return true;
+}
+
+(:debug)
+function testFacts(phase as Number, reason as Number, locked as Boolean) as FaceFacts {
+    var f = new FaceFacts();
+    f.phase = phase;
+    f.reason = reason;
+    f.touchLocked = locked;
+    f.phoneAgoSec = 60;
+    return f;
+}
+
+// [phase, reason, touch locked, top, bottom, top key, top pill, bottom key, bottom pill]
+(:test)
+function testFaceControlsForEveryState(logger as Test.Logger) as Boolean {
+    var none = Face.REASON_NONE;
+    var rows = [
+        [Face.PHASE_READY, none, 0, Face.CONTROL_START, Face.CONTROL_STOP, 1, 1, 0, 0],
+        [Face.PHASE_READY, Face.REASON_NO_PHONE, 0, Face.CONTROL_START, Face.CONTROL_STOP, 1, 1, 0, 0],
+        [Face.PHASE_READY, Face.REASON_TIMEOUT_LAUNCH, 0, Face.CONTROL_NONE, Face.CONTROL_NONE, 0, 0, 0, 0],
+        [Face.PHASE_READY, Face.REASON_ENDED, 0, Face.CONTROL_DETAILS, Face.CONTROL_STOP, 1, 1, 0, 0],
+        [Face.PHASE_READY, Face.REASON_STORAGE_FULL, 0, Face.CONTROL_DETAILS, Face.CONTROL_STOP, 1, 1, 0, 0],
+        [Face.PHASE_READY, Face.REASON_MIC_PERMISSION, 0, Face.CONTROL_DETAILS, Face.CONTROL_STOP, 1, 1, 0, 0],
+        [Face.PHASE_READY, Face.REASON_MIC_STOPPED, 0, Face.CONTROL_DETAILS, Face.CONTROL_STOP, 1, 1, 0, 0],
+        [Face.PHASE_STARTING, none, 0, Face.CONTROL_LOCK, Face.CONTROL_STOP, 1, 1, 1, 1],
+        [Face.PHASE_ACTIVE, none, 0, Face.CONTROL_LOCK, Face.CONTROL_STOP, 1, 1, 1, 1],
+        [Face.PHASE_ACTIVE, Face.REASON_STORAGE_FULL, 0, Face.CONTROL_LOCK, Face.CONTROL_STOP, 1, 1, 1, 1],
+        [Face.PHASE_STARTING, none, 1, Face.CONTROL_DETAILS, Face.CONTROL_UNLOCK, 1, 0, 1, 0],
+        [Face.PHASE_ACTIVE, none, 1, Face.CONTROL_DETAILS, Face.CONTROL_UNLOCK, 1, 0, 1, 0],
+        [Face.PHASE_ACTIVE, Face.REASON_MIC_STALLED, 1, Face.CONTROL_DETAILS, Face.CONTROL_UNLOCK, 1, 0, 1, 0],
+        [Face.PHASE_STOPPING, none, 0, Face.CONTROL_START, Face.CONTROL_STOP, 0, 0, 0, 0],
+        [Face.PHASE_STOPPING, Face.REASON_STORAGE_FULL, 0, Face.CONTROL_START, Face.CONTROL_STOP, 0, 0, 0, 0]
+    ] as Array<Array<Number>>;
+    for (var i = 0; i < rows.size(); i++) {
+        var r = rows[i];
+        var f = testFacts(r[0], r[1], r[2] == 1);
+        Test.assertEqualMessage(f.top(), r[3], "top, row " + i);
+        Test.assertEqualMessage(f.bottom(), r[4], "bottom, row " + i);
+        Test.assertEqualMessage(f.keyLive(true), r[5] == 1, "top key, row " + i);
+        Test.assertEqualMessage(f.pillLive(true), r[6] == 1, "top pill, row " + i);
+        Test.assertEqualMessage(f.keyLive(false), r[7] == 1, "bottom key, row " + i);
+        Test.assertEqualMessage(f.pillLive(false), r[8] == 1, "bottom pill, row " + i);
+    }
+    logger.debug("Controls verified in " + rows.size() + " states");
+    return true;
+}
+
+// Starts without the native microphone, which a simulator host may not have. Everything after
+// the start is the real engine, which finds no native capture running and completes its own stop.
+(:debug)
+class TestCapture extends VoiceCaptureEngine {
+    public var resumeFails as Boolean = false;
+
+    public function initialize() {
+        VoiceCaptureEngine.initialize();
+    }
+
+    public function startSession(startSegId as Number) as Boolean {
+        testEnterRunning(startSegId, 0);
+        return true;
+    }
+
+    public function onAppActive() as Void {
+        if (resumeFails) {
+            forceStopImmediate();
+        }
+    }
+
+    public function stopEndReason() as Number {
+        return resumeFails ? VoiceProto.END_MIC_ERROR : VoiceCaptureEngine.stopEndReason();
+    }
+}
+
+// Sends nothing: a transmit from inside a unit test hangs the simulator.
+(:debug)
+class TestTransport extends VoiceTransport {
+    public function initialize() {
+        VoiceTransport.initialize();
+    }
+
+    public function tick(ring as VoiceStorageRing, requireFullBurst as Boolean) as Void {
+    }
+}
+
+(:debug)
+function testFinishStop(ctrl as VoiceController) as Void {
+    var t0 = System.getTimer();
+    while (ctrl.isRecording() && System.getTimer() - t0 < 2000) {
+        ctrl.onMasterTick();
+    }
+}
+
+(:test)
+function testKeysThroughASession(logger as Test.Logger) as Boolean {
+    Storage.clearValues();
+    var ctrl = new VoiceController(VoiceProto.LAUNCH_OK);
+    ctrl.testStopTimer();
+    var mic = new TestCapture();
+    ctrl.testUseHardware(mic, new TestTransport());
+    var made = ctrl.createInitialView() as [VoiceView, VoiceInputDelegate];
+    var view = made[0];
+    var keys = made[1];
+
+    // Ready: back is not handled, so the watch leaves the app.
+    Test.assert(!keys.press(WatchUi.KEY_ESC));
+
+    // One press starts with touch on; a second, before any audio, locks.
+    Test.assert(keys.press(WatchUi.KEY_ENTER));
+    Test.assertEqual(ctrl.currentPhase(), VoiceProto.PHASE_STARTING);
+    Test.assert(!ctrl.isTouchLocked());
+    Test.assert(keys.press(WatchUi.KEY_ENTER));
+    Test.assertEqual(ctrl.currentPhase(), VoiceProto.PHASE_STARTING);
+    Test.assert(ctrl.isTouchLocked());
+
+    // Locked: either key closes the details and does nothing else.
+    keys.press(WatchUi.KEY_ENTER);
+    Test.assert(view.isDetails());
+    keys.press(WatchUi.KEY_ENTER);
+    Test.assert(!view.isDetails() && ctrl.isTouchLocked() && ctrl.isRecording());
+    keys.press(WatchUi.KEY_ENTER);
+    Test.assert(keys.press(WatchUi.KEY_ESC));
+    Test.assert(!view.isDetails() && ctrl.isTouchLocked() && ctrl.isRecording());
+    keys.press(WatchUi.KEY_ENTER);
+    ctrl.applyHighPower(false);
+    Test.assert(!view.isDetails() && ctrl.isTouchLocked() && ctrl.isRecording());
+
+    // The first press on a dimmed screen only wakes it; the next acts even if it stays dim.
+    keys.press(WatchUi.KEY_ESC);
+    Test.assert(ctrl.isTouchLocked());
+    keys.press(WatchUi.KEY_ESC);
+    Test.assert(!ctrl.isTouchLocked() && ctrl.isRecording());
+
+    // Touch does nothing for as long as it stays dim, whatever the keys did.
+    var ds = System.getDeviceSettings();
+    var stopY = FaceDraw.keycap(ds.screenWidth, ds.screenHeight, false)[4];
+    keys.touch(ds.screenWidth / 2, stopY);
+    keys.touch(ds.screenWidth / 2, stopY);
+    Test.assert(ctrl.isRecording() && ctrl.currentPhase() == VoiceProto.PHASE_STARTING);
+    ctrl.applyHighPower(true);
+
+    // A right swipe closes the details and otherwise does nothing.
+    keys.onNextPage();
+    Test.assert(view.isDetails());
+    Test.assert(keys.swipe(WatchUi.SWIPE_RIGHT));
+    Test.assert(!view.isDetails());
+    Test.assert(keys.swipe(WatchUi.SWIPE_RIGHT));
+    Test.assert(ctrl.currentPhase() == VoiceProto.PHASE_STARTING && !ctrl.isTouchLocked());
+    keys.press(WatchUi.KEY_ENTER);
+    Test.assert(ctrl.isTouchLocked());
+
+    // Back unlocks, then stops; more presses while it winds down neither restart nor leave.
+    Test.assert(keys.press(WatchUi.KEY_ESC));
+    Test.assert(!ctrl.isTouchLocked() && ctrl.isRecording());
+    Test.assert(keys.press(WatchUi.KEY_ESC));
+    Test.assertEqual(ctrl.currentPhase(), VoiceProto.PHASE_STOPPING);
+    Test.assert(keys.press(WatchUi.KEY_ESC));
+    Test.assert(keys.press(WatchUi.KEY_ENTER));
+    Test.assertEqual(ctrl.currentPhase(), VoiceProto.PHASE_STOPPING);
+    testFinishStop(ctrl);
+    Test.assertEqual(ctrl.currentPhase(), VoiceProto.PHASE_READY);
+    Test.assertEqual(ctrl.lastEndReason(), VoiceProto.END_USER_STOP);
+
+    // Unlocked: one press of back stops.
+    keys.press(WatchUi.KEY_ENTER);
+    mic.testCallbacks().onData(new [2048]b);
+    ctrl.onMasterTick();
+    Test.assertEqual(ctrl.currentPhase(), VoiceProto.PHASE_ACTIVE);
+    Test.assert(keys.press(WatchUi.KEY_ESC));
+    Test.assertEqual(ctrl.currentPhase(), VoiceProto.PHASE_STOPPING);
+    testFinishStop(ctrl);
+
+    // A session that ends on its own while locked turns touch back on.
+    keys.press(WatchUi.KEY_ENTER);
+    keys.press(WatchUi.KEY_ENTER);
+    Test.assert(ctrl.isTouchLocked());
+    mic.testCallbacks().onError(Capture.CAPTURE_ERR_INTERNAL);
+    ctrl.onMasterTick();
+    testFinishStop(ctrl);
+    Test.assertEqual(ctrl.currentPhase(), VoiceProto.PHASE_READY);
+    Test.assert(!ctrl.isTouchLocked());
+
+    // Start shows what went wrong before it starts again.
+    keys.press(WatchUi.KEY_ENTER);
+    Test.assert(view.isDetails() && !ctrl.isRecording());
+    Test.assert(keys.press(WatchUi.KEY_ESC));
+    Test.assert(!view.isDetails() && !ctrl.isRecording());
+
+    // A microphone that does not come back after an interruption ends the session the same way.
+    keys.press(WatchUi.KEY_ENTER);
+    keys.press(WatchUi.KEY_ENTER);
+    Test.assert(ctrl.isTouchLocked());
+    mic.resumeFails = true;
+    ctrl.onAppActive();
+    Test.assertEqual(ctrl.currentPhase(), VoiceProto.PHASE_READY);
+    Test.assertEqual(ctrl.lastEndReason(), VoiceProto.END_MIC_ERROR);
+    Test.assert(!ctrl.isTouchLocked());
+
+    Storage.clearValues();
+    logger.debug("Start, lock, details, unlock and stop verified on enter and back alone");
+    return true;
+}
+
+(:test)
+function testReadyDetailsAndTaps(logger as Test.Logger) as Boolean {
+    var ds = System.getDeviceSettings();
+    var top = FaceDraw.keycap(ds.screenWidth, ds.screenHeight, true);
+    var bottom = FaceDraw.keycap(ds.screenWidth, ds.screenHeight, false);
+    var midX = ds.screenWidth / 2;
+
+    // The microphone would not start on a watch no phone has answered yet.
+    Storage.clearValues();
+    VoiceProto.writeIntArray(VoiceProto.K_SESSION_META, [
+        VoiceProto.END_MIC_DENIED, 1795800100, -1, 0, 0, VoiceProto.TZ_UNSET, VoiceProto.TZ_UNSET
+    ] as Array<Number>);
+    var ctrl = new VoiceController(VoiceProto.LAUNCH_OK);
+    ctrl.testStopTimer();
+    var mic = new TestCapture();
+    ctrl.testUseHardware(mic, new TestTransport());
+    var made = ctrl.createInitialView() as [VoiceView, VoiceInputDelegate];
+    var view = made[0];
+    var keys = made[1];
+    var f = FaceSource.facts(ctrl.getSnapshot());
+    Test.assertEqual(f.reason, Face.REASON_MIC_PERMISSION);
+    Test.assert(!f.linkLive());
+    keys.press(WatchUi.KEY_ENTER);
+    Test.assert(view.isDetails() && !ctrl.isRecording());
+    ctrl.applyHighPower(false);
+    Test.assert(view.isDetails());
+    keys.swipe(WatchUi.SWIPE_RIGHT);
+    keys.onPreviousPage();
+    Test.assert(view.isDetails());
+    ctrl.applyHighPower(true);
+    keys.press(WatchUi.KEY_ENTER);
+    Test.assert(!view.isDetails() && !ctrl.isRecording());
+
+    // That watch can now start again, and its details offer the setup link while a phone is connected.
+    f = FaceSource.facts(ctrl.getSnapshot());
+    Test.assertEqual(f.top(), Face.CONTROL_START);
+    f.phoneConnected = true;
+    Test.assert(f.linkLive());
+    f.phoneConnected = false;
+    Test.assert(!f.linkLive());
+
+    // Taps: the grey control and open sky do nothing, a live control acts.
+    keys.touch(midX, bottom[4]);
+    keys.touch(midX, ds.screenHeight / 2);
+    keys.touch(0, top[4]);
+    Test.assert(!ctrl.isRecording());
+    keys.touch(midX, top[4]);
+    Test.assert(ctrl.isRecording() && !ctrl.isTouchLocked());
+    view.showDetails(true);
+    keys.touch(midX, bottom[4]);
+    Test.assert(!view.isDetails() && ctrl.isRecording());
+    keys.touch(midX, top[4]);
+    Test.assert(ctrl.isTouchLocked());
+    keys.touch(midX, bottom[4]);
+    keys.touch(midX, top[4]);
+    Test.assert(ctrl.isTouchLocked() && !view.isDetails() && ctrl.isRecording());
+    ctrl.setTouchLock(false);
+    keys.touch(ds.screenWidth - 1, bottom[4]);
+    Test.assertEqual(ctrl.currentPhase(), VoiceProto.PHASE_STOPPING);
+    testFinishStop(ctrl);
+
+    // Opened from a surface the watch times out: enter starts nothing, back leaves.
+    var blocked = new VoiceController(VoiceProto.LAUNCH_FROM_GLANCE);
+    blocked.testStopTimer();
+    var blockedKeys = new VoiceInputDelegate(blocked, new VoiceView(blocked));
+    blockedKeys.press(WatchUi.KEY_ENTER);
+    Test.assert(!blocked.isRecording());
+    Test.assert(!blockedKeys.press(WatchUi.KEY_ESC));
+
+    Storage.clearValues();
+    logger.debug("Details in ready, retry after a microphone failure, and tap areas verified");
     return true;
 }
 

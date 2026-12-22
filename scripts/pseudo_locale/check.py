@@ -158,6 +158,7 @@ def parse_harness_log(log_path: Path) -> dict:
                 "expected_ctrl": unescape_pl(parts[10]) if len(parts) > 10 else "",
                 "draw_calls": [],
                 "panels": [],
+                "pills": [],
                 "block_max_y": None,
             }
         elif line.startswith("PL_PANEL|") and cur_id is not None:
@@ -168,6 +169,8 @@ def parse_harness_log(log_path: Path) -> dict:
                 "w": int(parts[3]),
                 "h": int(parts[4]),
             })
+        elif line.startswith("PL_PILL|") and cur_id is not None:
+            states[cur_id]["pills"].append([int(v) for v in line.split("|")[1:5]])
         elif line.startswith("PL_DRAW|") and cur_id is not None:
             parts = line.split("|")
             # PL_DRAW|x|y|w|h|just|font|text
@@ -282,6 +285,25 @@ def check_geometry_for_state(st: dict, meta: dict) -> list[dict]:
                     "panel": [pl, pt, pr, pb],
                 })
 
+    # Every label stays inside the pill it is centred on, and no two pills on the face touch.
+    pills = [(x, y, x + pw, y + ph) for x, y, pw, ph in st["pills"]]
+    for c in calls:
+        left, top, right, bot = text_bounds(c, w)
+        mx, my = (left + right) / 2, (top + bot) / 2
+        for pl, pt, pr, pb in pills:
+            if pl <= mx <= pr and pt <= my <= pb and (left < pl or right > pr or top < pt - 1 or bot > pb + 1):
+                issues.append({
+                    "kind": "pill_overflow",
+                    "state": st["name"],
+                    "text": c["text"],
+                    "bounds": [left, top, right, bot],
+                    "chord": [pl, pt, pr, pb],
+                })
+    for i, a in enumerate(pills):
+        for b in pills[i + 1 :]:
+            if a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]:
+                issues.append({"kind": "pill_overlap", "state": st["name"], "text": f"{a} <-> {b}"})
+
     # 4. Check FaceDraw.block() and header did not silently drop words!
     if st["expected_block"]:
         expected_words = normalize_words(st["expected_block"])
@@ -354,12 +376,12 @@ def check_geometry_for_state(st: dict, meta: dict) -> list[dict]:
                 "state": st["name"],
                 "expected": st["expected_pill"],
             })
-    if st["expected_ctrl"]:
-        if not any(c["text"] == st["expected_ctrl"] for c in calls):
+    for label in filter(None, st["expected_ctrl"].split("\t")):
+        if not any(c["text"] == label for c in calls):
             issues.append({
                 "kind": "missing_control",
                 "state": st["name"],
-                "expected": st["expected_ctrl"],
+                "expected": label,
             })
 
     return issues
@@ -438,7 +460,7 @@ def check_unbracketed_for_state(st: dict) -> list[dict]:
     ]:
         val = st.get(key, "")
         if val:
-            if label in ("row1", "row2"):
+            if label in ("row1", "row2", "control"):
                 for piece_idx, piece in enumerate(val.split("\t")):
                     consume_phrase(piece, f"{label}.{piece_idx}")
             else:

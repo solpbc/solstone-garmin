@@ -9,7 +9,7 @@ import Toybox.WatchUi;
 
 // Reads the controller's snapshot into FaceFacts. The only place the face touches session state.
 module FaceSource {
-    function facts(snap as VoiceSnapshot, confirmStop as Boolean) as FaceFacts {
+    function facts(snap as VoiceSnapshot) as FaceFacts {
         var f = new FaceFacts();
         f.phase = snap.phase;
         var engaged = snap.phase != VoiceProto.PHASE_READY;
@@ -20,7 +20,7 @@ module FaceSource {
         f.capSec = snap.capSec;
         f.phoneConnected = snap.phoneLink;
         f.launchBlockReason = snap.launchBlockReason;
-        f.confirmStop = confirmStop && engaged;
+        f.touchLocked = snap.touchLocked && engaged;
         f.phoneAgoSec = -1;
         if (snap.phoneLinked) {
             var at = snap.lastPhoneEpoch;
@@ -61,16 +61,15 @@ module FaceSource {
     }
 }
 
-// The first screen and, one press down, the details. Touch is off for a session's length,
-// so every action also works on the enter and back keys alone.
+// The face and its details page. Every action works on the enter and back keys alone:
+// some watches have no others, and the owner can lock the touchscreen during a session.
 class VoiceView extends WatchUi.View {
     private var _ctrl as VoiceController;
     private var _details as Boolean = false;
-    private var _confirmAtMs as Number = 0;
+    private var _dim as Boolean = false;
+    private var _pressedDim as Boolean = false;
     private var _pairDay as Number = -1;
     private var _pair as Array<Float> = [390.0f, 1170.0f];
-
-    const CONFIRM_MS = 3000;
 
     public function initialize(ctrl as VoiceController) {
         View.initialize();
@@ -79,9 +78,6 @@ class VoiceView extends WatchUi.View {
 
     public function showDetails(on as Boolean) as Void {
         _details = on;
-        if (on) {
-            _confirmAtMs = 0;
-        }
         WatchUi.requestUpdate();
     }
 
@@ -89,17 +85,26 @@ class VoiceView extends WatchUi.View {
         return _details;
     }
 
-    public function confirmArmed() as Boolean {
-        return _confirmAtMs != 0 && (System.getTimer() - _confirmAtMs) < CONFIRM_MS;
+    // During a session the details are a quick look: they close when the screen dims.
+    public function onPowerChanged(high as Boolean) as Void {
+        _dim = !high;
+        _pressedDim = false;
+        if (_dim && _details && _ctrl.currentPhase() != VoiceProto.PHASE_READY) {
+            showDetails(false);
+        }
     }
 
-    public function armConfirm() as Void {
-        _confirmAtMs = System.getTimer();
-        WatchUi.requestUpdate();
+    // A dimmed screen shows no controls, so touches do nothing until they are back in view.
+    public function ignoresTouch() as Boolean {
+        return _dim;
     }
 
-    public function clearConfirm() as Void {
-        _confirmAtMs = 0;
+    // The first key press on a dimmed screen only wakes it. The next one always acts: some watches
+    // are set not to light up for a key, and stop must still work.
+    public function takesWakePress() as Boolean {
+        var wake = _dim && !_pressedDim;
+        _pressedDim = _dim;
+        return wake;
     }
 
     private function style() as SunArc.Style {
@@ -131,11 +136,8 @@ class VoiceView extends WatchUi.View {
         if (st == SunArc.STYLE_DIM) {
             return;
         }
-        var armed = confirmArmed();
-        if (!armed) {
-            _confirmAtMs = 0;
-        }
-        var f = FaceSource.facts(snap, armed);
+        _dim = false;
+        var f = FaceSource.facts(snap);
         if (_details) {
             FaceDraw.details(dc, f);
         } else {
@@ -144,6 +146,8 @@ class VoiceView extends WatchUi.View {
     }
 }
 
+// onSelect and onBack stay unhandled on purpose: they fold a key press together with a tap or a
+// right swipe. Left alone, each arrives here as what it was: onKey, onTap or onSwipe.
 class VoiceInputDelegate extends WatchUi.BehaviorDelegate {
     private var _ctrl as VoiceController;
     private var _view as VoiceView;
@@ -154,77 +158,141 @@ class VoiceInputDelegate extends WatchUi.BehaviorDelegate {
         _view = view;
     }
 
-    // Start at once; stop only on a second press within three seconds.
-    public function onSelect() as Boolean {
-        if (_ctrl.isTimeoutLaunch() && !_ctrl.isRecording()) {
+    private function facts() as FaceFacts {
+        return FaceSource.facts(_ctrl.getSnapshot());
+    }
+
+    public function onKey(evt as WatchUi.KeyEvent) as Boolean {
+        return press(evt.getKey());
+    }
+
+    public function onTap(evt as WatchUi.ClickEvent) as Boolean {
+        var at = evt.getCoordinates();
+        return touch(at[0], at[1]);
+    }
+
+    public function onSwipe(evt as WatchUi.SwipeEvent) as Boolean {
+        return swipe(evt.getDirection());
+    }
+
+    public function press(key as Number) as Boolean {
+        if (key != WatchUi.KEY_ENTER && key != WatchUi.KEY_ESC) {
+            return false;
+        }
+        if (_view.takesWakePress()) {
             return true;
         }
-        // On the details page of an unlinked watch, enter sends the setup link only when the button is live.
-        var snap = _ctrl.getSnapshot();
-        var facts = FaceSource.facts(snap, false);
-        if (_view.isDetails() && !_ctrl.isRecording() && !_ctrl.isStarting() && !_ctrl.isPhoneLinked()) {
-            if (facts.canLink() && _ctrl.phoneConnected()) {
+        return key == WatchUi.KEY_ENTER ? enter() : back();
+    }
+
+    public function touch(x as Number, y as Number) as Boolean {
+        return _view.ignoresTouch() ? true : tap(x, y);
+    }
+
+    // A sleeve can swipe right, so during a session the swipe itself never stops it or leaves. Some
+    // watches report a right swipe as the BACK key instead; locking the touchscreen covers those.
+    public function swipe(direction as Number) as Boolean {
+        if (direction != WatchUi.SWIPE_RIGHT) {
+            return false;
+        }
+        if (_view.ignoresTouch()) {
+            return true;
+        }
+        if (_view.isDetails()) {
+            leaveDetails();
+            return true;
+        }
+        return facts().engaged();
+    }
+
+    public function enter() as Boolean {
+        var f = facts();
+        if (_view.isDetails()) {
+            if (f.linkLive()) {
                 _ctrl.requestLinkPhone();
-            }
-            return true;
-        }
-        if (_ctrl.isRecording() || _ctrl.isStarting()) {
-            if (_view.confirmArmed()) {
-                _view.clearConfirm();
-                _ctrl.toggleRecording();
-                WatchUi.requestUpdate();
             } else {
-                // Always show the "press again to stop" prompt on the first screen before stopping.
-                _view.showDetails(false);
-                _view.armConfirm();
+                leaveDetails();
             }
-            return true;
+        } else if (f.keyLive(true)) {
+            perform(f.top());
         }
-        if (!_view.isDetails() && facts.control() == Face.CONTROL_DETAILS) {
-            // The control reads "details" after a failure or full ring: show what happened first.
-            _view.showDetails(true);
-            return true;
-        }
-        _view.showDetails(false);
-        _ctrl.toggleRecording();
-        WatchUi.requestUpdate();
         return true;
     }
 
+    // False only when there is nothing to do here, which lets the watch leave the app. During a
+    // session it is always handled: on some watches leaving ends the session.
+    public function back() as Boolean {
+        if (_view.isDetails()) {
+            leaveDetails();
+            return true;
+        }
+        var f = facts();
+        if (f.keyLive(false)) {
+            perform(f.bottom());
+        }
+        return f.engaged();
+    }
+
+    public function tap(x as Number, y as Number) as Boolean {
+        var f = facts();
+        if (_view.isDetails()) {
+            if (f.linkLive() && FaceDraw.hitsLink(y)) {
+                _ctrl.requestLinkPhone();
+            } else {
+                leaveDetails();
+            }
+        } else if (f.pillLive(true) && FaceDraw.hitsPill(true, x, y)) {
+            perform(f.top());
+        } else if (f.pillLive(false) && FaceDraw.hitsPill(false, x, y)) {
+            perform(f.bottom());
+        }
+        return true;
+    }
+
+    private function perform(control as Number) as Void {
+        switch (control) {
+            case Face.CONTROL_START:
+                _ctrl.start();
+                break;
+            case Face.CONTROL_LOCK:
+                _ctrl.setTouchLock(true);
+                break;
+            case Face.CONTROL_UNLOCK:
+                _ctrl.setTouchLock(false);
+                break;
+            case Face.CONTROL_STOP:
+                _ctrl.stop();
+                break;
+            case Face.CONTROL_DETAILS:
+                _view.showDetails(true);
+                break;
+        }
+    }
+
     public function onNextPage() as Boolean {
-        _view.showDetails(true);
+        if (!_view.takesWakePress()) {
+            _view.showDetails(true);
+        }
         return true;
     }
 
     public function onPreviousPage() as Boolean {
-        leaveDetails();
+        if (!_view.takesWakePress()) {
+            leaveDetails();
+        }
         return true;
     }
 
     // Once the owner has read why the last session ended, the face goes back to start.
     private function leaveDetails() as Void {
-        if (_view.isDetails() && !_ctrl.isRecording()) {
+        if (_view.isDetails() && !facts().engaged()) {
             _ctrl.dismissLastEndReason();
         }
         _view.showDetails(false);
     }
 
-    // During a session back shows the details and never leaves: on some watches leaving ends the session.
-    public function onBack() as Boolean {
-        if (_view.isDetails()) {
-            leaveDetails();
-            return true;
-        }
-        if (_ctrl.isRecording() || _ctrl.isStarting()) {
-            _view.showDetails(true);
-            return true;
-        }
-        return false;
-    }
-
     public function onMenu() as Boolean {
-        var facts = FaceSource.facts(_ctrl.getSnapshot(), false);
-        if (facts.canLink() && _ctrl.phoneConnected()) {
+        if (facts().linkLive()) {
             _ctrl.requestLinkPhone();
         }
         return true;

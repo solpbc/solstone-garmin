@@ -66,12 +66,12 @@ source/
   VoiceBgService.mc     isolated 64 KB background ServiceDelegate burst drainer
   VoiceCaptureEngine.mc ISR-minimal audio callbacks and continuous 5-minute Audio.Capture loop
   VoiceController.mc    foreground master timer, session lifecycle, display gating
-  VoiceFace.mc          first-screen and details face layout
+  VoiceFace.mc          first screen's two controls, and details layout
   VoiceOggSplitter.mc   streaming Ogg Opus page-boundary splitter with CRC-32 rebasing
   VoiceProtocol.mc      SLV3/SLVS binary framing, tag16, SPSC metadata keys
   VoiceStorageRing.mc   single-writer integer-keyed ring with empty-window compaction
   VoiceTransport.mc     strict half-duplex burst-and-ACK Bluetooth transport
-  VoiceView.mc          snapshot-to-face adapter, 3s double-SELECT stop guard, BACK-to-details
+  VoiceView.mc          snapshot-to-face adapter; START, BACK and tap handling, touch lock
   VoiceUnitTests.mc     Connect IQ Run No Evil unit test suite (--unit-test only)
 resources*/             watch strings ("solstone") and resolution-matched launcher icons (SVGs and MIP PNGs)
 docs/protocol.md        SLV3/SLVS binary wire format and half-duplex flow

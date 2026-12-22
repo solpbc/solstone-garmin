@@ -67,6 +67,7 @@ class SpyDc {
     }
     public function fillPolygon(pts) { _real.fillPolygon(pts); }
     public function drawLine(x1, y1, x2, y2) { _real.drawLine(x1, y1, x2, y2); }
+    public function fillRectangle(x, y, w, h) { _real.fillRectangle(x, y, w, h); }
     public function fillCircle(x, y, r) { _real.fillCircle(x, y, r); }
     public function drawCircle(x, y, r) { _real.drawCircle(x, y, r); }
     public function drawArc(x, y, r, dir, s, e) { _real.drawArc(x, y, r, dir, s, e); }
@@ -75,6 +76,8 @@ class SpyDc {
     public function fillRoundedRectangle(x, y, w, h, r) {
         if (w > _real.getWidth() * 60 / 100 && h > _real.getHeight() * 50 / 100) {
             System.println("PL_PANEL|" + x + "|" + y + "|" + w + "|" + h);
+        } else if (w > _real.getWidth() * 30 / 100) {
+            System.println("PL_PILL|" + x + "|" + y + "|" + w + "|" + h);
         }
         _real.fillRoundedRectangle(x, y, w, h, r);
     }
@@ -97,7 +100,7 @@ class PseudoHarnessApp extends Application.AppBase {
     }
 }
 
-// [name, page(0=first, 1=details), phase, reason, elapsedSec, heldSec, phoneAgoSec, confirmStop, phoneConnected, launchBlockReason]
+// [name, page(0=first, 1=details), phase, reason, elapsedSec, heldSec, phoneAgoSec, touchLocked, phoneConnected, launchBlockReason]
 var PL_STATES = [
     ["ready-first", 0, 0, 0, 0, 0, 40, 0, 1, 0],
     ["ready-details", 1, 0, 0, 0, 0, 120, 0, 1, 0],
@@ -111,7 +114,20 @@ var PL_STATES = [
     ["active-sec-details", 1, 2, 0, 45, 20, 20, 0, 1, 0],
     ["active-min-details", 1, 2, 0, 754, 120, 20, 0, 1, 0],
     ["active-hr-details", 1, 2, 0, 3912, 120, 20, 0, 1, 0],
-    ["active-confirm-first", 0, 2, 0, 3912, 120, 20, 1, 1, 0],
+    ["starting-locked-first", 0, 1, 0, 0, 0, 40, 1, 1, 0],
+    ["starting-locked-details", 1, 1, 0, 0, 0, 40, 1, 1, 0],
+    ["starting-locked-unlinked-details", 1, 1, 0, 0, 0, -1, 1, 1, 0],
+    ["active-locked-first", 0, 2, 0, 3912, 120, 20, 1, 1, 0],
+    ["active-locked-details", 1, 2, 0, 3912, 120, 20, 1, 1, 0],
+    ["active-locked-unlinked-details", 1, 2, 0, 3912, 15, -1, 1, 1, 0],
+    ["active-locked-quiet-phone-details", 1, 2, 0, 3912, 15, 3540, 1, 1, 0],
+    ["active-locked-stalled-first", 0, 2, 3, 3912, 29, 2700, 1, 1, 0],
+    ["active-locked-stalled-details", 1, 2, 3, 3912, 29, 2700, 1, 1, 0],
+    ["active-locked-full-first", 0, 2, 4, 2160, 2160, 2100, 1, 1, 0],
+    ["active-locked-phone-old-first", 0, 2, 6, 3912, 60, 40, 1, 1, 0],
+    ["active-locked-phone-old-details", 1, 2, 6, 3912, 60, 40, 1, 1, 0],
+    ["active-locked-watch-old-details", 1, 2, 7, 3912, 60, 40, 1, 1, 0],
+    ["stopping-first", 0, 3, 0, 600, 120, 20, 0, 1, 0],
     ["active-stalled-first", 0, 2, 3, 3912, 29, 2700, 0, 1, 0],
     ["active-stalled-details", 1, 2, 3, 3912, 29, 2700, 0, 1, 0],
     ["active-full-details", 1, 2, 4, 2160, 2160, 2100, 0, 1, 0],
@@ -183,15 +199,6 @@ class PseudoHarnessView extends WatchUi.View {
         WatchUi.requestUpdate();
     }
 
-    private function controlLabel(kind) {
-        if (kind == Face.CONTROL_START) { return Face.str(Rez.Strings.Start); }
-        if (kind == Face.CONTROL_STOP) { return Face.str(Rez.Strings.Stop); }
-        if (kind == Face.CONTROL_CONFIRM) { return Face.str(Rez.Strings.PressAgainToStop); }
-        if (kind == Face.CONTROL_LINK) { return Face.str(Rez.Strings.OpenOnPhone); }
-        if (kind == Face.CONTROL_DETAILS) { return Face.str(Rez.Strings.Details); }
-        return "";
-    }
-
     public function onUpdate(dc) {
         if (_done || _idx < 0 || _idx >= PL_STATES.size()) {
             return;
@@ -211,7 +218,7 @@ class PseudoHarnessView extends WatchUi.View {
         f.elapsedSec = s[4];
         f.heldSec = s[5];
         f.phoneAgoSec = s[6];
-        f.confirmStop = (s[7] == 1);
+        f.touchLocked = (s[7] == 1);
         f.phoneConnected = (s[8] == 1);
         f.launchBlockReason = s[9];
 
@@ -227,33 +234,37 @@ class PseudoHarnessView extends WatchUi.View {
         if (s[1] == 0) {
             var p = f.pill();
             if (p != null) { expPill = p; }
-            var ck = f.control();
-            if (ck == Face.CONTROL_NONE) {
+            if (f.top() == Face.CONTROL_NONE) {
                 var panelId = (f.launchBlockReason == VoiceProto.LAUNCH_FROM_POST_INSTALL)
                     ? Rez.Strings.TimeoutPanelPostInstall : Rez.Strings.TimeoutPanel;
                 expBlock = Face.str(panelId);
             } else {
-                expCtrl = controlLabel(ck);
+                expCtrl = FaceDraw.label(f.top()) + "\t" + FaceDraw.label(f.bottom());
+                if (f.touchLocked) {
+                    expSub = Face.str(Rez.Strings.TouchscreenLocked);
+                }
             }
         } else {
             var running = (f.phase == Face.PHASE_ACTIVE);
             var starting = (f.phase == Face.PHASE_STARTING);
             var stopping = (f.phase == Face.PHASE_STOPPING);
             var activeAlert = f.engaged() && (f.reason == Face.REASON_MIC_STALLED || f.reason == Face.REASON_STORAGE_FULL);
-            var failed = (f.control() == Face.CONTROL_DETAILS) || (f.reason == Face.REASON_TIMEOUT_LAUNCH) || (!running && activeAlert);
+            var failed = f.needsReading() || (f.reason == Face.REASON_TIMEOUT_LAUNCH) || (!running && activeAlert);
             expHeader = running ? Face.elapsedText(f.elapsedSec)
                 : (failed ? (f.pill() as String)
                 : (starting ? Face.str(Rez.Strings.Starting)
                 : (stopping ? Face.str(Rez.Strings.Stopping) : Face.str(Rez.Strings.Ready))));
             if (running) {
-                expSub = activeAlert ? (f.pill() as String) : Face.str(Rez.Strings.Running);
+                expSub = activeAlert ? (f.pill() as String) : Face.str(f.touchLocked ? Rez.Strings.RunningLocked : Rez.Strings.Running);
+            } else if (starting && f.touchLocked && !failed) {
+                expSub = Face.str(Rez.Strings.TouchscreenLocked);
             }
             if (f.engaged() || f.heldSec != 0) {
                 expRow1 = Face.str(Rez.Strings.HeldOnWatch) + "\t" + f.heldText();
             }
             expRow2 = Face.str(Rez.Strings.PhoneCheckedIn) + "\t" + f.phoneText();
             var canLink = f.canLink();
-            var link = canLink && f.phoneConnected;
+            var link = f.linkLive();
             var step = (canLink && f.reason == Face.REASON_NO_PHONE) ? Face.str(Rez.Strings.StepNoPhoneLink) : f.nextStep();
             if (step != null) {
                 expBlock = step;
@@ -265,7 +276,7 @@ class PseudoHarnessView extends WatchUi.View {
                 expBlock = f.engaged() ? Face.str(Rez.Strings.HopLine) : Face.fmt(Rez.Strings.HoldsAbout, (f.capSec / 60).toString());
             }
             if (link) {
-                expCtrl = controlLabel(Face.CONTROL_LINK);
+                expCtrl = Face.str(Rez.Strings.OpenOnPhone);
             }
         }
 

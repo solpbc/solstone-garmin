@@ -3,16 +3,19 @@
 
     <string id="Start">start</string>
     <string id="Stop">stop</string>
-    <string id="PressAgainToStop">press again to stop</string>
+    <string id="Lock">lock</string>
+    <string id="Unlock">unlock</string>
     <string id="Details">details</string>
+    <string id="TouchscreenLocked">touchscreen locked</string>
     <string id="OpenOnPhone">open on your phone</string>
     <string id="Ready">ready</string>
     <string id="Starting">starting</string>
     <string id="Running">running</string>
+    <string id="RunningLocked">running · touchscreen locked</string>
     <string id="Stopping">stopping</string>
 
     <string id="PillTimeout">open from apps and activities</string>
-    <string id="PillMicPermission">microphone access needed</string>
+    <string id="PillMicPermission">microphone unavailable</string>
     <string id="PillMicStalled">audio needs attention</string>
     <string id="PillStorageFull">watch storage is full</string>
     <string id="PillEnded">session ended unexpectedly</string>
@@ -25,7 +28,7 @@
     <string id="TimeoutPanelPostInstall">opened after install, solstone closes after about 2 minutes.</string>
     <string id="StepTimeout">opened from a glance or a watch face, solstone closes after about 2 minutes. for a session, open it from apps and activities.</string>
     <string id="StepTimeoutPostInstall">opened after install, solstone closes after about 2 minutes. for a session, open it from apps and activities.</string>
-    <string id="StepMicPermission">solstone can't reach the microphone. reinstall it from the Connect IQ Store and allow its permissions.</string>
+    <string id="StepMicPermission">solstone couldn't start the microphone. try again, or reinstall to allow permissions.</string>
     <string id="StepMicStalled">stop and start again. if it happens again, restart your watch.</string>
     <string id="StepStorageFull">open solstone on your phone and keep it nearby so saved audio can move, then start again.</string>
     <string id="StepMicStopped">start again. if the microphone stops a second time, restart your watch.</string>
