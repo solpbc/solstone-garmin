@@ -3,6 +3,7 @@
 
 import Toybox.Application.Storage;
 import Toybox.Audio.Capture;
+import Toybox.Graphics;
 import Toybox.Lang;
 import Toybox.System;
 import Toybox.Test;
@@ -1568,4 +1569,123 @@ function testOggGranuleEdgeCasesAndResets(logger as Test.Logger) as Boolean {
     Storage.clearValues();
     logger.debug("Ogg granule edge cases verified (CAP_STOPPING+cont=88630ms, pre-page resets=0, zero-body EOS=278000ms, mid-stream passthrough=" + r140 + "ms)");
     return true;
+}
+
+// Counts how often the transport asks about the phone, which is never there.
+(:debug)
+class TestAwayTransport extends VoiceTransport {
+    public var asked as Number = 0;
+
+    public function initialize() {
+        VoiceTransport.initialize();
+    }
+
+    public function phoneConnected() as Boolean {
+        asked++;
+        return false;
+    }
+}
+
+(:test)
+function testTransportAsksAboutThePhoneOnlyWhenItMatters(logger as Test.Logger) as Boolean {
+    Storage.clearValues();
+    var ring = new VoiceStorageRing();
+    var tx = new TestAwayTransport();
+    tx.resetCursor(ring.ackedSeq());
+
+    // Nothing waiting, then less than a full burst during a session.
+    tx.tick(ring, false);
+    var chunk = new [VoiceProto.SLAB_TARGET_BYTES]b;
+    for (var i = 0; i < VoiceProto.BURST_SLABS - 1; i++) {
+        Test.assert(ring.appendChunk(chunk, 16, 1, 1795651200, 0, i * 2000, i == 0));
+    }
+    tx.tick(ring, true);
+    Test.assertEqual(tx.asked, 0);
+
+    // A full burst, or any slab once batching ends, asks at once and then once a second while away.
+    tx.tick(ring, false);
+    Test.assertEqual(tx.asked, 1);
+    Test.assert(ring.appendChunk(chunk, 16, 1, 1795651200, 0, 14000, false));
+    tx.tick(ring, true);
+    Test.assertEqual(tx.asked, 1);
+    var t0 = System.getTimer();
+    while (System.getTimer() - t0 < 1050) {
+    }
+    tx.tick(ring, true);
+    Test.assertEqual(tx.asked, 2);
+    Test.assert(tx.isIdle());
+    Test.assertEqual(ring.pendingCount(), VoiceProto.BURST_SLABS);
+
+    // A waiting status frame alone is still worth asking for.
+    Storage.clearValues();
+    var empty = new VoiceStorageRing();
+    var hello = new TestAwayTransport();
+    hello.queueStatus(new [VoiceProto.STATUS_SIZE]b);
+    hello.tick(empty, false);
+    Test.assertEqual(hello.asked, 1);
+    Storage.clearValues();
+    return true;
+}
+
+(:test)
+function testScreenIsStaleOnlyWhenItWouldChange(logger as Test.Logger) as Boolean {
+    Storage.clearValues();
+    var ctrl = new VoiceController(VoiceProto.LAUNCH_OK);
+    ctrl.testStopTimer();
+    var mic = new TestCapture();
+    ctrl.testUseHardware(mic, new TestTransport());
+    var view = (ctrl.createInitialView() as [VoiceView, VoiceInputDelegate])[0];
+    var ds = System.getDeviceSettings();
+    var bmp = Graphics.createBufferedBitmap({ :width => ds.screenWidth, :height => ds.screenHeight }).get() as Graphics.BufferedBitmap;
+    var dc = bmp.getDc();
+
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+
+    // Every step an owner can see makes it stale; drawing settles it.
+    Test.assert(ctrl.start());
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+    mic.testCallbacks().onData(new [900]b);
+    ctrl.onMasterTick();
+    Test.assertEqual(ctrl.currentPhase(), VoiceProto.PHASE_ACTIVE);
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+    ctrl.setTouchLock(true);
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+    ctrl.onBackgroundData({ "a" => -1, "z" => [3974, -10498] });
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+    view.showDetails(true);
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+
+    // The running time counts seconds on the details page, and only there.
+    var t0 = System.getTimer();
+    while (System.getTimer() - t0 < 1050) {
+    }
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+
+    // Coming back from another screen always draws.
+    view.onShow();
+    Test.assert(view.isStale());
+
+    ctrl.stop();
+    testFinishStop(ctrl);
+    Storage.clearValues();
+    return true;
+}
+
+// Draws, then expects nothing left to draw. A minute or second can turn between the two, so it tries again.
+(:debug)
+function testDrawFresh(view as VoiceView, dc as Graphics.Dc) as Void {
+    for (var i = 0; i < 3; i++) {
+        view.onUpdate(dc);
+        if (!view.isStale()) {
+            return;
+        }
+    }
+    Test.assert(false);
 }

@@ -437,8 +437,7 @@ class VoiceController {
                 _phoneEverAcked = 1;
                 _sessionMetaDirty = true;
             }
-            _fgMetaDirty = true;
-            requestUiRefresh();
+            _fgMetaDirty = true; // the next once-a-second check redraws if this changed the screen
         }
     }
 
@@ -557,6 +556,16 @@ class VoiceController {
         }
 
         if (_highPower && (_uiTick % 4 == 0)) {
+            refreshIfStale();
+        }
+    }
+
+    // Once a second: draw only when the screen would look different. MIP screens never dim, so
+    // drawing every second would run for the whole session.
+    private function refreshIfStale() as Void {
+        var ref = _view;
+        var view = ref != null ? ref.get() as VoiceView? : null;
+        if (view != null && view.isStale()) {
             WatchUi.requestUpdate();
         }
     }

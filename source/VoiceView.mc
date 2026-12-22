@@ -68,6 +68,7 @@ class VoiceView extends WatchUi.View {
     private var _details as Boolean = false;
     private var _dim as Boolean = false;
     private var _pressedDim as Boolean = false;
+    private var _drawn as String?; // what the screen shows, or null when it must be drawn again
     private var _pairDay as Number = -1;
     private var _pair as Array<Float> = [390.0f, 1170.0f];
 
@@ -83,6 +84,33 @@ class VoiceView extends WatchUi.View {
 
     public function isDetails() as Boolean {
         return _details;
+    }
+
+    public function onShow() as Void {
+        _drawn = null;
+    }
+
+    // Everything on the screen that can change, as one string. The sun moves once a minute.
+    private function look(f as FaceFacts, minute as Float, point as Array<Number>?) as String {
+        var s = minute.toNumber() + "," + f.phase + "," + f.reason + "," + f.touchLocked + "," + f.phoneConnected
+            + "," + (f.phoneAgoSec == -1);
+        if (point != null) {
+            s += "," + point[0] + "," + point[1];
+        }
+        if (_details) {
+            s += "," + Face.elapsedText(f.elapsedSec) + "," + f.heldText() + "," + f.phoneText() + "," + f.quietPhone();
+        }
+        return s;
+    }
+
+    // True when a redraw would change the screen.
+    public function isStale() as Boolean {
+        var drawn = _drawn;
+        if (drawn == null) {
+            return true;
+        }
+        var snap = _ctrl.getSnapshot();
+        return !drawn.equals(look(FaceSource.facts(snap), SunArc.nowMinute(), FaceSource.sunPoint(snap)));
     }
 
     // During a session the details are a quick look: they close when the screen dims.
@@ -127,12 +155,14 @@ class VoiceView extends WatchUi.View {
     }
 
     public function onUpdate(dc as Graphics.Dc) as Void {
+        _drawn = null;
         if (System has :getDisplayMode && System.getDisplayMode() == System.DISPLAY_MODE_OFF) {
             return;
         }
         var st = style();
         var snap = _ctrl.getSnapshot();
-        SunArc.draw(dc, st, SunArc.nowMinute(), pair(snap));
+        var minute = SunArc.nowMinute();
+        SunArc.draw(dc, st, minute, pair(snap));
         if (st == SunArc.STYLE_DIM) {
             return;
         }
@@ -143,6 +173,7 @@ class VoiceView extends WatchUi.View {
         } else {
             FaceDraw.first(dc, f);
         }
+        _drawn = look(f, minute, FaceSource.sunPoint(snap));
     }
 }
 

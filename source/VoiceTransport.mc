@@ -46,6 +46,7 @@ class VoiceTransport {
 
     private const TX_TIMEOUT_MS as Number = 5000;
     private const ACK_TIMEOUT_MS as Number = 6000;
+    private const AWAY_RECHECK_MS as Number = 1000;
 
     private var _state as TxState = TX_IDLE;
     private var _gen as Number = 0;
@@ -53,6 +54,8 @@ class VoiceTransport {
     private var _ackWaitStartMs as Number = 0;
     private var _backoffUntilMs as Number = 0;
     private var _backoffMs as Number = 2000;
+    private var _away as Boolean = false;
+    private var _awayMs as Number = 0;
 
     private var _nextSeq as Number = 0;
     private var _burstSent as Number = 0;
@@ -171,6 +174,10 @@ class VoiceTransport {
         }
     }
 
+    public function phoneConnected() as Boolean {
+        return System.getDeviceSettings().phoneConnected;
+    }
+
     // Called from 250ms master Timer ONLY (never inside onData() or onComplete()).
     public function tick(ring as VoiceStorageRing, requireFullBurst as Boolean) as Void {
         var now = System.getTimer();
@@ -203,7 +210,21 @@ class VoiceTransport {
         }
         _backoffUntilMs = 0;
 
-        if (!System.getDeviceSettings().phoneConnected) {
+        // Nothing to send yet: leave before asking the watch about the phone, which builds a large object.
+        if (_burstSent == 0 && _pendingStatus == null) {
+            var acked = ring.ackedSeq();
+            var waiting = ring.headSeq() - ((_nextSeq <= acked) ? (acked + 1) : _nextSeq);
+            if (waiting <= 0 || (requireFullBurst && waiting < VoiceProto.BURST_SLABS)) {
+                return;
+            }
+        }
+
+        if (_away && (now - _awayMs) < AWAY_RECHECK_MS) {
+            return;
+        }
+        _away = !phoneConnected();
+        if (_away) {
+            _awayMs = now;
             return;
         }
 

@@ -421,15 +421,10 @@ class VoiceOggSplitter {
     }
 
     private function combineHeaderAndLace() as ByteArray {
-        var out = new [27 + _nseg]b;
-        for (var i = 0; i < 27; i++) {
-            out[i] = _hdrBuf[i];
-        }
-        if (_nseg > 0 && _laceBuf != null) {
-            var lace = _laceBuf as ByteArray;
-            for (var j = 0; j < _nseg; j++) {
-                out[27 + j] = lace[j];
-            }
+        var out = _hdrBuf.slice(0, 27);
+        var lace = _laceBuf;
+        if (_nseg > 0 && lace != null) {
+            out.addAll(lace);
         }
         return out;
     }
