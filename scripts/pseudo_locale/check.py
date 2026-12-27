@@ -348,17 +348,18 @@ def check_geometry_for_state(st: dict, meta: dict) -> list[dict]:
 
     # 5. Check sub, rows, pill(), and control() expected texts actually rendered whole.
     if st.get("expected_sub"):
-        sw = normalize_words(st["expected_sub"])
         drawn_words = []
         for c in calls:
             drawn_words.extend(normalize_words(c["text"]))
-        n = len(sw)
-        if not any(drawn_words[i : i + n] == sw for i in range(len(drawn_words) - n + 1)):
-            issues.append({
-                "kind": "missing_sub",
-                "state": st["name"],
-                "expected": st["expected_sub"],
-            })
+        for piece in st["expected_sub"].split("\t"):
+            sw = normalize_words(piece)
+            n = len(sw)
+            if n and not any(drawn_words[i : i + n] == sw for i in range(len(drawn_words) - n + 1)):
+                issues.append({
+                    "kind": "missing_sub",
+                    "state": st["name"],
+                    "expected": piece,
+                })
     for row_key in ("expected_row1", "expected_row2"):
         if st.get(row_key):
             for piece in st[row_key].split("\t"):
@@ -460,9 +461,9 @@ def check_unbracketed_for_state(st: dict) -> list[dict]:
     ]:
         val = st.get(key, "")
         if val:
-            if label in ("row1", "row2", "control"):
+            if label in ("sub", "row1", "row2", "control"):
                 for piece_idx, piece in enumerate(val.split("\t")):
-                    consume_phrase(piece, f"{label}.{piece_idx}")
+                    consume_phrase(piece, f"{label}.{piece_idx}", allow_prefix=(label == "sub" and piece_idx > 0))
             else:
                 consume_phrase(val, label, allow_prefix=(label == "block"))
 

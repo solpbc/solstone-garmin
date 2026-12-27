@@ -255,7 +255,9 @@ class PseudoHarnessView extends WatchUi.View {
                 : (starting ? Face.str(Rez.Strings.Starting)
                 : (stopping ? Face.str(Rez.Strings.Stopping) : Face.str(Rez.Strings.Ready))));
             if (running) {
-                expSub = activeAlert ? (f.pill() as String) : Face.str(f.touchLocked ? Rez.Strings.RunningLocked : Rez.Strings.Running);
+                expSub = activeAlert
+                    ? ((f.pill() as String) + (f.touchLocked ? "\t" + Face.str(Rez.Strings.TouchscreenLocked) : ""))
+                    : Face.str(f.touchLocked ? Rez.Strings.RunningLocked : Rez.Strings.Running);
             } else if (starting && f.touchLocked && !failed) {
                 expSub = Face.str(Rez.Strings.TouchscreenLocked);
             }

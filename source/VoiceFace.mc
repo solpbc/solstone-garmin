@@ -601,6 +601,9 @@ module FaceDraw {
             var sub = activeAlert ? f.pill() as String : Face.str(f.touchLocked ? Rez.Strings.RunningLocked : Rez.Strings.Running);
             var subColor = activeAlert ? Face.ALERT : (Face.isMip() ? 0xFFAA55 : Face.LIVE);
             y = block(dc, sub, Graphics.FONT_XTINY, subColor, y, h / 2, rowMargin);
+            if (activeAlert && f.touchLocked) {
+                y = block(dc, Face.str(Rez.Strings.TouchscreenLocked), Graphics.FONT_XTINY, headerColor, y, h / 2, rowMargin);
+            }
         } else if (starting && f.touchLocked && !failed) {
             y = block(dc, Face.str(Rez.Strings.TouchscreenLocked), Graphics.FONT_XTINY, headerColor, y, h / 2, rowMargin);
         }
