@@ -1,0 +1,7 @@
+<resources>
+    <jsonData id="GlowFeel" filename="glow-feel.json"/>
+    <jsonData id="GlowBody" filename="glow-body.json"/>
+    <jsonData id="GlowMoment" filename="glow-moment.json"/>
+    <jsonData id="GlowMind" filename="glow-mind.json"/>
+    <jsonData id="GlowCores" filename="glow-cores.json"/>
+</resources>

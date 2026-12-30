@@ -72,10 +72,18 @@ source/
   VoiceStorageRing.mc   single-writer integer-keyed ring with empty-window compaction
   VoiceTransport.mc     strict half-duplex burst-and-ACK Bluetooth transport
   VoiceView.mc          snapshot-to-face adapter; START, BACK and tap handling, touch lock
-  VoiceUnitTests.mc     Connect IQ Run No Evil unit test suite (--unit-test only)
-resources*/             watch strings ("solstone") and resolution-matched launcher icons (SVGs and MIP PNGs)
-docs/protocol.md        SLV3/SLVS binary wire format and half-duplex flow
-scripts/                formatting/SPDX/permission checks and simulator test runner
+  GlowProto.mc          glow (voice, tapped notes, or both): SLG1 message fields, slots and keys
+  GlowStore.mc          glow kept in its own slots until the phone has it
+  GlowSender.mc         sends glow in turn with recordings
+  GlowBg.mc             what a background wake sends of a glow
+  GlowMic.mc            glow's microphone: clips, windows, and when a glow ends
+  GlowPage.mc           the glow page, its touches and keys
+  GlowNotes.mc          the notes to pick from, and what stays between glows
+  VoiceUnitTests.mc     Connect IQ Run No Evil unit tests (--unit-test only)
+  Glow*UnitTests.mc     the same, for glow
+resources*/             watch strings ("solstone"), resolution-matched launcher icons (SVGs and MIP PNGs), and glow's pictures and lists
+docs/protocol.md        SLV3/SLVS/SLG1 binary wire formats and half-duplex flow
+scripts/                formatting/SPDX/permission checks, simulator test runner, and the script that makes glow's note lists
 ```
 
 ## build & test
@@ -97,7 +105,7 @@ ephemeral local RSA-4096 signing key under `bin/` automatically when `DEV_KEY`
 is not set. `make package` requires an explicit `DEV_KEY`.
 
 see [AGENTS.md](AGENTS.md) for architecture invariants and Connect IQ runtime
-constraints, and [docs/protocol.md](docs/protocol.md) for the `SLV3` wire
+constraints, and [docs/protocol.md](docs/protocol.md) for the wire and storage
 specification.
 
 ## license

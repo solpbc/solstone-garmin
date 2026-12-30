@@ -70,6 +70,8 @@ class VoiceTransport {
     private var _lastTzLon100 as Number = VoiceProto.TZ_UNSET;
     private var _pendingStatus as ByteArray? = null;
     private var _sendingStatus as Boolean = false;
+    private var _answerDue as Boolean = false; // the phone answers a status frame
+    private var _statusMs as Number = 0;
 
     public function initialize() {
     }
@@ -79,6 +81,12 @@ class VoiceTransport {
     }
 
     public function isIdle() as Boolean { return _state == TX_IDLE; }
+    // Idle also between the slabs of a burst. This isn't.
+    public function isBetweenBursts() as Boolean { return _state == TX_IDLE && _burstSent == 0; }
+    public function isAnswerDue() as Boolean {
+        return _answerDue && (timerMs() - _statusMs) < ACK_TIMEOUT_MS;
+    }
+    public function onHeard() as Void { _answerDue = false; }
     public function totalTxOk() as Number { return _totalTxOk; }
     public function totalTxErr() as Number { return _totalTxErr; }
     public function totalAcks() as Number { return _totalAcks; }
@@ -143,6 +151,8 @@ class VoiceTransport {
             _sendingStatus = false;
             if (ok) {
                 _pendingStatus = null;
+                _answerDue = true;
+                _statusMs = timerMs();
             }
             _state = TX_IDLE;
             return;
@@ -154,7 +164,7 @@ class VoiceTransport {
             _nextSeq++;
             if (sentSeq == _burstTargetSeq) {
                 _state = TX_WAIT_ACK;
-                _ackWaitStartMs = System.getTimer();
+                _ackWaitStartMs = timerMs();
             } else {
                 _state = TX_IDLE;
             }
@@ -167,7 +177,7 @@ class VoiceTransport {
     private function enterBackoff() as Void {
         _state = TX_IDLE;
         _burstSent = 0;
-        _backoffUntilMs = System.getTimer() + _backoffMs;
+        _backoffUntilMs = timerMs() + _backoffMs;
         if (_backoffMs < 12000) {
             _backoffMs = _backoffMs * 2;
             if (_backoffMs > 12000) { _backoffMs = 12000; }
@@ -178,9 +188,15 @@ class VoiceTransport {
         return System.getDeviceSettings().phoneConnected;
     }
 
+    // A test sends to a pretend phone, on a pretend clock.
+    protected function transmit(message as ByteArray, gen as Number) as Void {
+        Communications.transmit(message, {}, new VoiceTxListener(self.weak(), gen));
+    }
+    protected function timerMs() as Number { return System.getTimer(); }
+
     // Called from 250ms master Timer ONLY (never inside onData() or onComplete()).
     public function tick(ring as VoiceStorageRing, requireFullBurst as Boolean) as Void {
-        var now = System.getTimer();
+        var now = timerMs();
 
         if (_state == TX_SENDING) {
             if ((now - _txStartMs) >= TX_TIMEOUT_MS) {
@@ -237,7 +253,7 @@ class VoiceTransport {
             _state = TX_SENDING;
             _txStartMs = now;
             try {
-                Communications.transmit(statusFrame, {}, new VoiceTxListener(self.weak(), sGen));
+                transmit(statusFrame, sGen);
             } catch (_) {
                 if (_gen == sGen && _state == TX_SENDING) {
                     _sendingStatus = false;
@@ -292,7 +308,7 @@ class VoiceTransport {
         _state = TX_SENDING;
         _txStartMs = now;
         try {
-            Communications.transmit(slab, {}, new VoiceTxListener(self.weak(), callGen));
+            transmit(slab, callGen);
         } catch (_) {
             if (_gen == callGen && _state == TX_SENDING) {
                 _totalTxErr++;

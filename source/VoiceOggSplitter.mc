@@ -3,6 +3,14 @@
 
 import Toybox.Lang;
 
+// Who takes what the splitter makes. The ring is the recorder's; glow has a store of its own.
+typedef OggSink as interface {
+    function emitHeaderBytes(ring as VoiceStorageRing, hdr as ByteArray, now as Number) as Boolean;
+    function emitAudioBytes(ring as VoiceStorageRing, bytes as ByteArray, now as Number) as Boolean;
+    function emitFinalSegmentChunk(ring as VoiceStorageRing, bytes as ByteArray, now as Number) as Boolean;
+    function onOggSegmentRotated(now as Number) as Void;
+};
+
 // Streaming RFC 3533 / RFC 7845 Ogg Opus page-boundary splitter with O(log L) GF(2) CRC-32
 // header rebasing. Keeps Audio.Capture running continuously across 5-minute segment boundaries
 // while emitting standalone, zero-based, EOS-terminated Ogg Opus files for every segment.
@@ -136,7 +144,7 @@ class VoiceOggSplitter {
     public function feed(
         chunk as ByteArray,
         wantRotate as Boolean,
-        engine as VoiceCaptureEngine,
+        engine as OggSink,
         ring as VoiceStorageRing,
         now as Number
     ) as Boolean {
@@ -271,7 +279,7 @@ class VoiceOggSplitter {
     private function fallbackToPassthrough(
         chunk as ByteArray,
         pos as Number,
-        engine as VoiceCaptureEngine,
+        engine as OggSink,
         ring as VoiceStorageRing,
         now as Number
     ) as Boolean {
@@ -294,7 +302,7 @@ class VoiceOggSplitter {
 
     private function finishPageHeader(
         wantRotate as Boolean,
-        engine as VoiceCaptureEngine,
+        engine as OggSink,
         ring as VoiceStorageRing,
         now as Number
     ) as Boolean {
@@ -413,7 +421,7 @@ class VoiceOggSplitter {
         return true;
     }
 
-    private function completeRotation(engine as VoiceCaptureEngine, now as Number) as Void {
+    private function completeRotation(engine as OggSink, now as Number) as Void {
         _baseGran = _nextBaseGran;
         _lastGoodGran = _nextBaseGran;
         _segAudioGran = -1l;

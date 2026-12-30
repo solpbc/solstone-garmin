@@ -2,6 +2,7 @@
 // Copyright (c) 2026 sol pbc
 
 import Toybox.Application;
+import Toybox.Attention;
 import Toybox.Background;
 import Toybox.Communications;
 import Toybox.Lang;
@@ -20,6 +21,14 @@ class VoiceController {
     private var _ring as VoiceStorageRing;
     private var _capture as VoiceCaptureEngine;
     private var _tx as VoiceTransport;
+    private var _glow as GlowStore;
+    private var _glowTx as GlowSender;
+    private var _mic as GlowMic;
+    private var _kept as GlowKept;
+    private var _page as WeakReference?;          // the glow page, which holds this controller
+    private var _glowOpen as Boolean = false;     // until its end has been seen here
+    private var _glowEnd as Number = VoiceProto.END_NONE; // why the last glow ended itself, until it is read
+    private var _startHeld as Boolean = false;    // a recording waits for glow's microphone to be off
     private var _timer as Timer.Timer;
 
     private var _sessionStartMs as Number = 0;
@@ -48,6 +57,11 @@ class VoiceController {
         _ring = new VoiceStorageRing();
         _capture = new VoiceCaptureEngine();
         _tx = new VoiceTransport();
+        _glow = new GlowStore();
+        _glowTx = new GlowSender(_glow);
+        _ring.useGlow(_glow);
+        _mic = new GlowMic(_glow, _capture, _ring);
+        _kept = new GlowKept();
         _timer = new Timer.Timer();
 
         restoreSessionMeta();
@@ -94,7 +108,7 @@ class VoiceController {
         return new VoiceSnapshot(
             currentPhase(),
             currentReason(),
-            _lastEndReason,
+            (_glowEnd == VoiceProto.END_NONE) ? _lastEndReason : (_glow.isOwing() ? VoiceProto.END_STORAGE_FULL : _glowEnd),
             _lastEndEpoch,
             startEp,
             heldSec,
@@ -107,13 +121,18 @@ class VoiceController {
             tzLon,
             _touchDisabled,
             _capture.isInterrupted(),
-            _launchBlockReason
+            _launchBlockReason,
+            _glow.isReady() && _glow.isWaiting(),
+            _glowEnd != VoiceProto.END_NONE && _mic.isWhole() && !_mic.isBusy() && !_glow.isOwing()
         );
     }
 
     public function currentPhase() as Number {
         if (_stopping) {
             return VoiceProto.PHASE_STOPPING;
+        }
+        if (_startHeld) {
+            return VoiceProto.PHASE_STARTING;
         }
         if (_capture.hasLiveAudio()) {
             return VoiceProto.PHASE_ACTIVE;
@@ -157,13 +176,25 @@ class VoiceController {
 
     // Delegate actions for WatchUi layer
     public function start() as Boolean {
-        if (_launchBlockReason != VoiceProto.LAUNCH_OK || _capture.isRecording()) {
+        if (_launchBlockReason != VoiceProto.LAUNCH_OK || _capture.isRecording() || _startHeld || _mic.isOpen()) {
             return false;
+        }
+        if (_mic.isBusy()) {
+            _startHeld = true;
+            syncFaceState();
+            requestUiRefresh();
+            return true;
         }
         return startRecording();
     }
 
     public function stop() as Void {
+        if (_startHeld) {
+            _startHeld = false;
+            syncFaceState();
+            requestUiRefresh();
+            return;
+        }
         if (_capture.isRecording() && !_stopping) {
             stopRecording(VoiceProto.END_USER_STOP);
         }
@@ -219,6 +250,7 @@ class VoiceController {
     }
 
     public function dismissLastEndReason() as Void {
+        _glowEnd = VoiceProto.END_NONE;
         if (_lastEndReason != VoiceProto.END_NONE) {
             _lastEndReason = VoiceProto.END_NONE;
             _lastEndEpoch = 0;
@@ -285,6 +317,7 @@ class VoiceController {
             return false;
         }
 
+        _glowEnd = VoiceProto.END_NONE;
         _lastEndReason = VoiceProto.END_NONE;
         _lastEndEpoch = 0;
         persistSessionMeta();
@@ -330,6 +363,7 @@ class VoiceController {
     private function finalizeStoppedSession(reason as Number) as Void {
         _stopping = false;
         _sessionStartEpoch = 0;
+        _mic.restFirst();
         setTouchEnabled(true);
         recordEndReason(reason);
         _ring.persistFgMeta(0, _capture.segId(), _capture.segEpoch());
@@ -337,6 +371,119 @@ class VoiceController {
         syncFaceState();
         persistHealthAndQueueStatus();
         requestUiRefresh();
+    }
+
+    // ---- glow ----
+
+    // Only what the page itself uses.
+    public function glowMic() as GlowMic { return _mic; }
+    public function glowKept() as GlowKept { return _kept; }
+
+    // Whether the page may open: the phone says there is glow, what is kept belongs to its journal, and nothing
+    // else has the microphone or is about to.
+    public function canOpenGlow() as Boolean {
+        var offer = _glowTx.offer();
+        return _launchBlockReason == VoiceProto.LAUNCH_OK && currentPhase() == VoiceProto.PHASE_READY && !_mic.isOpen()
+            && offer != null && (offer[0] as Number) == 1 && _kept.isOf(offer[3] as String)
+            && _glow.room() != GlowStore.ROOM_NOT_READY;
+    }
+
+    // Null when it can't open.
+    public function openGlow() as GlowPage? {
+        if (!canOpenGlow()) {
+            return null;
+        }
+        _glowEnd = VoiceProto.END_NONE;
+        _mic.open(false); // the page asks for the microphone once it can be seen
+        var page = newPage((_glowTx.offer() as Array<Object>)[2] as String);
+        _page = page.weak();
+        _glowOpen = true;
+        return page;
+    }
+
+    protected function newPage(scene as String) as GlowPage { return new GlowPage(self, scene); }
+    protected function hasGlowVoice() as Boolean { return GLOW_HAS_VOICE; }
+
+    public function glowNoVoice() as GlowPage.NoVoice {
+        var offer = _glowTx.offer();
+        if (!hasGlowVoice()) {
+            return GlowPage.NO_VOICE_WATCH;
+        }
+        if (offer == null || (offer[1] as Number) != 1) {
+            return GlowPage.NO_VOICE_JOURNAL;
+        }
+        var room = _glow.room();
+        if (room == GlowStore.ROOM_VOICE) {
+            return GlowPage.HAS_VOICE;
+        }
+        return (room == GlowStore.ROOM_NOTE) ? GlowPage.NO_VOICE_ROOM : GlowPage.NO_ROOM;
+    }
+
+    private function glowPage() as GlowPage? {
+        var ref = _page;
+        return (ref != null) ? ref.get() as GlowPage? : null;
+    }
+
+    private function glowTick() as Void {
+        _mic.tick();
+        var page = glowPage();
+        if (page != null) {
+            page.tick();
+        }
+        var offer = _glowTx.offer();
+        var follows = offer == null || _kept.isOf(offer[3] as String);
+        if (_mic.isOpen() && page == null) {
+            _mic.close(); // no page, no glow, whatever took it away
+        } else if (_mic.isOpen() && page != null && !follows) {
+            page.leave(); // it belongs to the journal of before
+        }
+        // Storage can refuse the last of it after the owner has closed it.
+        if (_glowOpen && !_mic.isOpen() && (_mic.ended() != GlowMic.END_NONE || !_mic.isBusy())) {
+            _glowOpen = false;
+            onGlowClosed();
+        }
+        if (_startHeld && !_mic.isBusy() && (!_ring.isHeld() || _ring.isFull())) {
+            _startHeld = false;
+            startRecording();
+        }
+        if (offer == null || _mic.isOpen()) {
+            return;
+        }
+        var words = _glowTx.words();
+        if (!follows) {
+            if (_uiTick % 4 == 0 && _kept.follow(offer[3] as String)) {
+                _glowTx.forgetWords();
+            }
+            return;
+        }
+        if (!(offer[4] as String).equals(_kept.revision())) {
+            words.want(offer[4] as String);
+        }
+        var got = words.take();
+        if (got != null) {
+            _kept.keepWords(got[0] as String, got[1] as GlowRaw);
+        }
+    }
+
+    // By the owner, or by itself. Then the owner has to know.
+    private function onGlowClosed() as Void {
+        if (_mic.ended() == GlowMic.END_NONE) {
+            return;
+        }
+        _glowEnd = (_mic.ended() == GlowMic.END_FALTERED) ? VoiceProto.END_MIC_ERROR : VoiceProto.END_STORAGE_FULL;
+        var page = glowPage();
+        if (page != null) {
+            page.leave();
+        }
+        buzz();
+        requestUiRefresh();
+    }
+
+    // A test counts them.
+    protected function buzz() as Void {
+        if (Attention has :vibrate) {
+            Attention.vibrate([new Attention.VibeProfile(75, 500)]);
+        }
     }
 
     private function syncFaceState() as Void {
@@ -424,6 +571,11 @@ class VoiceController {
 
     // Strictly RAM-only inside BLE PhoneAppMessage callback: ZERO Storage I/O and ZERO Storage.clearValues() here.
     public function onPhoneMessage(msg as Communications.PhoneAppMessage) as Void {
+        _tx.onHeard();
+        if (GlowProto.isGlow(msg.data)) {
+            _glowTx.onPhoneData(msg.data);
+            return;
+        }
         if (_tx.onPhoneMessage(msg, _ring)) {
             var ver = _tx.lastPhoneProtoVer();
             var ackEp = _tx.lastAckEpoch();
@@ -457,6 +609,7 @@ class VoiceController {
 
     public function onBackgroundData(data as Application.PersistableType) as Void {
         _ring.syncBgAck();
+        _glow.syncBackground();
         var sessionDirty = false;
         if (data instanceof Dictionary) {
             var d = data as Dictionary;
@@ -491,6 +644,7 @@ class VoiceController {
 
     public function onStorageChanged() as Void {
         _ring.syncBgAck();
+        _glow.syncBackground();
         requestUiRefresh();
     }
 
@@ -512,6 +666,10 @@ class VoiceController {
         if (view != null) {
             view.onPowerChanged(high);
         }
+        var page = glowPage();
+        if (page != null) {
+            page.onPowerChanged(high);
+        }
         if (high) {
             WatchUi.requestUpdate();
         }
@@ -529,10 +687,13 @@ class VoiceController {
             finalizeStoppedSession(endR);
         }
         retryDeferred(false);
+        glowTick();
+        _glow.inUse = _mic.isOpen() || _mic.isBusy();
+        _glow.tick(false);
         syncFaceState();
 
         // Strictly off-callback compaction: only on the 250ms master timer when BLE transport is idle and ring is empty
-        if (_tx.isIdle() && _ring.pendingCount() == 0 && _ring.needsCompaction()) {
+        if (_tx.isIdle() && _ring.pendingCount() == 0 && _ring.needsCompaction() && !_mic.isOpen() && !_mic.isBusy()) {
             if (_sessionMetaDirty) {
                 persistSessionMeta();
             }
@@ -544,7 +705,7 @@ class VoiceController {
 
         // Batch into K=8 bursts while recording; flush down to 0 on segment seal, stop, or compaction
         var batchOnly = _capture.isRecording() && !segSealed && !_ring.needsCompaction();
-        _tx.tick(_ring, batchOnly);
+        _glowTx.takeTurns(_tx, _ring, batchOnly, _capture.isRecording() || _mic.isOpen());
 
         _uiTick++;
         if (segSealed) {
@@ -573,7 +734,7 @@ class VoiceController {
     private function refreshIfStale() as Void {
         var ref = _view;
         var view = ref != null ? ref.get() as VoiceView? : null;
-        if (view != null && view.isStale()) {
+        if (view != null && !_mic.isOpen() && view.isStale()) {
             WatchUi.requestUpdate();
         }
     }
@@ -621,6 +782,16 @@ class VoiceController {
         var wasRec = _capture.isRecording();
         _capture.closeNow(_ring);
         retryDeferred(true); // last chance for a closing slab Storage refused
+        var page = glowPage();
+        if (page != null) {
+            page.stop();
+        }
+        var read = !_mic.isWhole() && !_glowOpen && _glowEnd == VoiceProto.END_NONE; // the owner knows of that loss
+        _mic.finishNow();
+        _glow.tick(true);
+        if (_glow.isOwing() || (!_mic.isWhole() && !read)) {
+            recordEndReason(VoiceProto.END_STORAGE_FULL); // what isn't stored goes with the app
+        }
         if (wasRec && _lastEndReason == VoiceProto.END_NONE) {
             recordEndReason(VoiceProto.END_USER_STOP);
         }
@@ -635,7 +806,7 @@ class VoiceController {
         syncFaceState();
         persistHealthAndQueueStatus();
 
-        if (_ring.pendingCount() > 0) {
+        if (_ring.pendingCount() > 0 || _glow.isWaiting()) {
             armBackgroundDrain();
         } else {
             disarmBackgroundTemporal();
@@ -647,6 +818,16 @@ class VoiceController {
     public function testUseHardware(capture as VoiceCaptureEngine, tx as VoiceTransport) as Void {
         _capture = capture;
         _tx = tx;
+        _glowTx.testNoHello();
+        _mic = new GlowMic(_glow, _capture, _ring);
+    }
+
+    (:debug)
+    public function testUseGlow(glow as GlowStore, mic as GlowMic, glowTx as GlowSender) as Void {
+        _glow = glow;
+        _mic = mic;
+        _glowTx = glowTx;
+        _ring.useGlow(glow);
     }
 
     (:debug)

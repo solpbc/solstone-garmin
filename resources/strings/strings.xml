@@ -52,6 +52,26 @@
     <string id="HoldsAbout">away from your phone, your watch holds about $1$ minutes.</string>
     <string id="HopLine">audio moves from your watch to solstone on your phone, then into your journal.</string>
 
+    <string id="GlowRecent">recent</string>
+    <string id="GlowReturn">return to voice</string>
+    <string id="GlowGotIt">got it</string>
+    <string id="GlowNext">next</string>
+    <string id="GlowWaiting">microphone is starting</string>
+    <string id="GlowOn">microphone is on</string>
+    <string id="GlowMicFailed">microphone isn't available · tapping only</string>
+    <string id="GlowOldJournal">journal needs an update · tapping only</string>
+    <string id="GlowFewRoom">watch storage is low · tapping only</string>
+    <string id="GlowNoRoom">watch storage is full. open solstone on your phone and keep it nearby so what's saved can move.</string>
+    <string id="GlowGuide1">your microphone is on in voice mode. what you share goes into your journal. glows also teach your journal your own voice.</string>
+    <string id="GlowGuide2">the microphone stays on when you lower your wrist. tap the middle to turn it off and pick notes instead.</string>
+    <string id="GlowGuide3">swipe up from the bottom to finish. to open a glow, swipe down in the solstone app before you tap start.</string>
+    <string id="GlowGuideNotes">pick a note and it goes into your journal. swipe up from the bottom to finish.</string>
+    <string id="GlowGuideNoVoice">glow is for notes on this watch, not your voice. pick one and it goes into your journal. swipe up from the bottom to finish.</string>
+    <string id="StepGlowStopped">glow closed, and what came in before that is saved. if the microphone stops again, restart your watch.</string>
+    <string id="StepGlowFull">glow closed, and what came in before that is saved. open solstone on your phone and keep it nearby so the glow can move.</string>
+    <string id="HeldGlow">glow</string>
+    <string id="HeldPlusGlow">$1$, plus glow</string>
+
     <string id="SecondsShort">$1$s</string>
     <string id="MinutesShort">$1$m</string>
     <string id="HoursMinutesShort">$1$h $2$m</string>

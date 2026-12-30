@@ -61,6 +61,7 @@ class VoiceStorageRing {
     private var _writeMaxMs as Number = 0;
     private var _writeCount as Number = 0;
     private var _resetCount as Number = 0;
+    private var _glow as GlowStore?; // shares Storage, and so every clear
     private var _faceInit as Boolean = false;
     private var _facePhase as Number = -1;
     private var _faceReason as Number = -1;
@@ -321,7 +322,15 @@ class VoiceStorageRing {
     }
     // A walk that is only unfinished is not reported as full; it takes a moment at launch.
     public function isFull() as Boolean { return _storageFull || _walkStuck; }
-    public function needsCompaction() as Boolean { return _slabsSinceReset >= 120; }
+    public function useGlow(glow as GlowStore) as Void { _glow = glow; }
+
+    public function needsCompaction() as Boolean {
+        var glow = _glow;
+        if (glow == null) {
+            return _slabsSinceReset >= 120;
+        }
+        return _slabsSinceReset + glow.sinceClear() >= 120 && glow.isAtRest();
+    }
     public function writeMaxMs() as Number { return _writeMaxMs; }
     public function writeCount() as Number { return _writeCount; }
     public function resetCount() as Number { return _resetCount; }
@@ -506,8 +515,7 @@ class VoiceStorageRing {
             writeValue(slot, slab);
         } catch (ex) {
             if (pendingCount() == 0 && !_clearedForRetry) {
-                _clearedForRetry = true; // once: clearing again on every retry would not help
-                forceCompactEmpty(1, _stageSegId, _stageSegEpoch);
+                _clearedForRetry = forceCompactEmpty(1, _stageSegId, _stageSegEpoch); // once: again on every retry would not help
                 try {
                     writeValue(slot, slab);
                 } catch (ex2) {
@@ -554,10 +562,15 @@ class VoiceStorageRing {
     // Compaction-stall defense (OVERWRITE_AND_RESET):
     // When ring drains 100% empty after >=120 slabs (~1 MB), clears Storage cleanly and rewrites metadata cursors.
     public function maybeCompactIfEmpty(fgActive as Number, segId as Number, segEpoch as Number) as Void {
-        if (isHeld() || pendingCount() > 0 || _slabsSinceReset < 120) {
+        if (isHeld() || pendingCount() > 0 || !needsCompaction()) {
             return;
         }
-        if (_bgLastWakeEpoch > 0 && (Time.now().value() - _bgLastWakeEpoch) < 35) {
+        var now = Time.now().value();
+        if (_bgLastWakeEpoch > 0 && (now - _bgLastWakeEpoch) < 35) {
+            return;
+        }
+        var glowBg = VoiceProto.readIntArray(GlowProto.K_BG, 6);
+        if (glowBg != null && (now - glowBg[5]).abs() < 35) {
             return;
         }
         forceCompactEmpty(fgActive, segId, segEpoch);
@@ -570,13 +583,35 @@ class VoiceStorageRing {
         }
     }
 
-    private function forceCompactEmpty(fgActive as Number, segId as Number, segEpoch as Number) as Void {
+    // False when it wasn't cleared: something in Storage is still waiting for the phone.
+    private function forceCompactEmpty(fgActive as Number, segId as Number, segEpoch as Number) as Boolean {
+        var glow = _glow;
+        if (pendingCount() > 0 || (glow != null && !glow.isAtRest())) {
+            return false;
+        }
+        var offer = null as Object?;
+        try {
+            offer = Storage.getValue(GlowProto.K_OFFER);
+        } catch (_) {}
+        // In the order they are written again: what says whose they are goes last.
+        var kept = [GlowProto.K_RECENT, GlowProto.K_WORDS, GlowProto.K_KEPT] as Array<Number>;
+        var were = [null, null, null] as Array<Object?>;
+        for (var i = 0; i < kept.size(); i++) {
+            try {
+                were[i] = Storage.getValue(kept[i]);
+            } catch (_) {
+                kept = [] as Array<Number>; // not one without the others
+            }
+        }
         var bgMeta = VoiceProto.readIntArray(VoiceProto.K_BG_META, 5);
         var health = VoiceProto.readIntArray(VoiceProto.K_HEALTH, 6);
         var face = VoiceProto.readIntArray(VoiceProto.K_FACE, 4);
         var sessMeta = VoiceProto.readIntArray(VoiceProto.K_SESSION_META, 7);
         try {
             Storage.clearValues();
+            if (glow != null) {
+                glow.onCleared();
+            }
             _slabsSinceReset = 0;
             _resetCount++;
             persistFgMeta(fgActive, segId, segEpoch);
@@ -596,7 +631,16 @@ class VoiceStorageRing {
             if (sessMeta != null) {
                 VoiceProto.writeIntArray(VoiceProto.K_SESSION_META, sessMeta);
             }
+            if (offer != null) {
+                Storage.setValue(GlowProto.K_OFFER, offer as Storage.ValueType);
+            }
+            for (var i = 0; i < kept.size(); i++) {
+                if (were[i] != null) {
+                    Storage.setValue(kept[i], were[i] as Storage.ValueType);
+                }
+            }
             VoiceProto.vlog("SV compacted empty ring at seq=" + _headSeq + " resets=" + _resetCount);
         } catch (_) {}
+        return true;
     }
 }

@@ -1,1 +1,6 @@
 project.manifest = manifest.xml
+
+# On the Venu 4 every second microphone start within one run of the app fails, so there glow is for notes only.
+base.excludeAnnotations = glowNotesOnly
+venu441mm.excludeAnnotations = glowVoice
+venu445mm.excludeAnnotations = glowVoice

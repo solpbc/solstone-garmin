@@ -250,6 +250,9 @@ class VoiceCaptureEngine {
         return 0;
     }
 
+    // Glow sets the microphone up for itself, so the next session has to do it again.
+    public function forgetSetup() as Void { _initialized = false; }
+
     private function ensureInitialized() as Boolean {
         if (_initialized && Capture.getState() != Capture.CAPTURE_UNINITIALIZED) {
             return true;

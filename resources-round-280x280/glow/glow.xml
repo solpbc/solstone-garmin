@@ -1,0 +1,9 @@
+<resources>
+    <jsonData id="GlowCores" filename="glow-cores.json"/>
+    <drawables>
+        <bitmap id="GlowStarsPaper" filename="stars-paper.png" dithering="none"/>
+        <bitmap id="GlowStarsNight" filename="stars-night.png" dithering="none"/>
+        <bitmap id="GlowGardenPaper" filename="garden-paper.png" dithering="none"/>
+        <bitmap id="GlowGardenNight" filename="garden-night.png" dithering="none"/>
+    </drawables>
+</resources>

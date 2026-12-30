@@ -3,7 +3,7 @@
 `solstone` transfers voice audio from the watch to the paired phone over
 Garmin Connect IQ's `Communications.transmit()` channel using a compact,
 strictly half-duplex binary framing protocol (`SLV3`), with 24-byte
-local link-status frames (`SLVS`).
+local link-status frames (`SLVS`). Glow has its own messages (`SLG1`, § 5).
 
 ## 1. Design Constraints
 
@@ -17,9 +17,9 @@ local link-status frames (`SLVS`).
   2-3x transient serialization overhead) while keeping framing overhead low
   enough to transfer faster than real-time 16 kHz Opus audio.
 - **Lock-free single-writer `Application.Storage` ring:**
-  - Data slots use integer keys `0..959` (`RING_CAP = 960`, ~8.7 MiB ceiling,
-    below Connect IQ's 10 MiB storage limit, holding over half an hour of
-    16 kHz Opus audio when away from the phone).
+  - Data slots use integer keys `0..959` (`RING_CAP = 960`, ~8.7 MB ceiling,
+    ~10.1 MB with glow's slots in § 6, below Connect IQ's 10 MiB (10.5 MB) storage
+    limit, holding over half an hour of 16 kHz Opus audio when away from the phone).
   - Key `-1` (`K_FG_META`, foreground sole writer):
     `[headSeq, fgAckedSeq, fgActive, modeId, segId, segEpoch, hbEpoch]`.
   - Key `-2` (`K_BG_META`, background sole writer):
@@ -51,7 +51,8 @@ local link-status frames (`SLVS`).
   when the app closes, and goes out before any newer clip.
 - **Zero-gap empty-window compaction:** Per-slab `Storage.deleteValue()` leaves
   tombstones that trigger multi-second synchronous compaction pauses on flash.
-  Instead, after 120 slabs (~1.05 MB, every ~5 minutes), the watch drains its
+  Instead, after 120 slabs of recordings and glow (~1.05 MB, every ~5 minutes),
+  and only while no glow is open or waiting (§ 6), the watch drains its
   pending burst to `0` and calls `Storage.clearValues()` inside the ~2.5-second
   inter-slab window while audio continues uninterrupted in the 32-slot RAM ring,
   rewriting metadata keys immediately. Undelivered slabs are never cleared or
@@ -141,3 +142,97 @@ manual setup tap:
 | `20..21` | 2 | `pendingSlabs` (`uint16`) |
 | `22` | 1 | `statusFlags` (`b0=charging`, `b1=stalled`, `b2=storageFull`, `b3=liveAudio`, `b4=interrupted`) |
 | `23` | 1 | `lastEndReason` (`0=none`, `1=user`, `2=full`, `3=micDenied`, `4=micError`, `5=unexpected`) |
+
+## 5. `SLG1` Glow Messages (Big-Endian)
+
+A glow is voice, tapped notes, or both, and it goes into your journal. The
+watch keeps it as one or more windows, each a list of items with an end record.
+It has its own store, its own messages and its own answers, and never moves the
+recording cursor. One message is one part of one item: an 82-byte header, then
+the payload.
+
+| Offset | Size | Field |
+|---|---:|---|
+| `0..3` | 4 | Magic `"SLG1"` (`0x53 0x4C 0x47 0x31`) |
+| `4` | 1 | Version (`1`) |
+| `5` | 1 | Flags: `4` answer wanted, `16` from the background, `64` continues the voice before it |
+| `6` | 1 | Kind: `1` voice, `2` note, `3` end record, `4` hello, `5` words wanted |
+| `7` | 1 | `0` |
+| `8..23` | 16 | Session id |
+| `24..39` | 16 | Window id |
+| `40..55` | 16 | Item id |
+| `56..63` | 8 | When the window opened, ms since 1970 |
+| `64..65` | 2 | UTC offset then, signed minutes |
+| `66..67` | 2 | Part, from 0 |
+| `68..69` | 2 | Parts |
+| `70..73` | 4 | Where the item starts in the window, ms |
+| `74..77` | 4 | Item length. Voice: ms from this start to the next clip's start, or to the stop. Otherwise `0` |
+| `78..79` | 2 | Payload length |
+| `80..81` | 2 | `tag16` of the payload |
+
+- Every id is a UUIDv4, except in kinds `4` and `5`, where all three are `0`. An
+  item's id is its window's with the last 16 bits XORed with the item's place in
+  the window, from 1. So the newest slab alone says which items a window has.
+- The joined parts of a voice item are one Ogg Opus file. A note is JSON. The
+  end record is `{"items":[id…],"duration":ms}`, with the items in the order
+  they happened. Its duration is the last item's start plus its length. In a
+  glow of several windows it is at least 3,000, because the journal takes no
+  shorter window of voice alone. An end record made at launch has the plain sum.
+- On a resend, only flags `4` and `16` may differ.
+- A damaged slab goes as an empty part. An item with nothing else in it goes as
+  an empty note, and the phone sets it aside. A damaged end record is made again.
+- Up to 8 parts, or 8 items of one part, go in one burst, with an answer wanted
+  on the last. A background wake sends up to 24 parts of one item. A pause of
+  2 s, doubling up to 5 minutes, follows a burst with no answer or no progress,
+  and then one message goes at a time until something gets through.
+
+The phone answers only when asked, with a dictionary that has no `"a"`. That is
+how the watch tells it from an answer about recordings.
+
+- `"g": [[item id, next part wanted, done]…]`. *Done* is `1` once the item is
+  safe on the phone. Only then may the watch write over its slots.
+- `"c": [glow, voice, scene, pairing id, words revision]`: what the watch may
+  offer. *Scene* is `garden`; any other value means stars. With no journal paired,
+  the first two are `0` and the pairing id is empty. It is left out while the phone
+  doesn't know its pairing yet, and one with the wrong types is ignored.
+- `"w": [revision, piece, pieces, [[word, kind]…]]`: the answer to words wanted,
+  which are the ones the journal picked for glow: people, places, projects and
+  things. The piece wanted, from 0, is in *Part*. The watch asks only while
+  neither a glow nor a voice session is open, and starts again if the revision
+  changes on the way. A word has 1 to 48 characters, no control characters, and
+  no space at either end. The watch keeps up to 256 words, or 16,000 bytes.
+
+Glow and recordings take turns, one burst each. While the answer to a status
+frame is due, glow waits, for up to 6 s. As with recordings, the phone waits 2.5
+seconds before it answers a message from the background.
+
+## 6. Glow Slots
+
+160 slots hold the messages themselves, in order. Four fields are finished when
+a slab is sent. Flags `4` and `16` are set then. Byte 7 holds the lap, which is
+how many times the slots have been gone round. The parts (`68..69`) and the item
+length (`74..77`) are the item's own only on its closing slab. The newest slab
+is the last one that holds the lap expected in its slot, so no head is saved.
+
+| Key | Written by | Value |
+|---|---|---|
+| `2000..2159` | foreground | One message each |
+| `-10` | foreground | `[numbering, start, tail, openEpochOrZero]` |
+| `-11` | background | `[numbering, tail, next part, last sent (1 recordings, 2 glow), no answer yet, epoch]` |
+| `-12` | foreground | `[glow, voice, scene, pairing id, words revision, day]` |
+| `-13` | foreground | `[opens in voice, cards seen, pairing id, words revision]` |
+| `-14` | foreground | The last 8 notes: `[[text, [id…], kind, word]…]` |
+| `-15` | foreground | The journal's words for glow: `[[word, kind]…]` |
+
+- *Numbering* is random. It is new when the slots start again from nothing, and
+  when `-10` can't be used and the run is found from the slots. The foreground
+  takes the background's tail only when the numbering is its own.
+- A slot is written over only once the **saved** tail is past it.
+- A slot that can't be read stays, and is tried again. A slab that Storage
+  refuses is tried again too, and nothing later is stored before it.
+- At launch an item without a closing slab ends at its last one. A window
+  without an end record gets it then.
+- `-13..-15` belong to the journal with the pairing id in `-13`. When the phone
+  names another id, or none, `-14` and `-15` are emptied first and `-13` is
+  written last, so a watch that stops halfway does it again. *Cards seen* is `1`
+  for the one about notes and `2` for the ones about voice.

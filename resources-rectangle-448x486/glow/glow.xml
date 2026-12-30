@@ -1,0 +1,6 @@
+<drawables>
+    <bitmap id="GlowStarsPaper" filename="stars-paper.png" automaticPalette="false" dithering="none"/>
+    <bitmap id="GlowStarsNight" filename="stars-night.png" automaticPalette="false" dithering="none"/>
+    <bitmap id="GlowGardenPaper" filename="garden-paper.png" automaticPalette="false" dithering="none"/>
+    <bitmap id="GlowGardenNight" filename="garden-night.png" automaticPalette="false" dithering="none"/>
+</drawables>

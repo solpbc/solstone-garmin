@@ -111,6 +111,10 @@ class FaceFacts {
     public var launchBlockReason as Number = VoiceProto.LAUNCH_OK;
     // Touch is off for now, by the owner's choice; only ever true during a session.
     public var touchLocked as Boolean = false;
+    // A glow waits on the watch too.
+    public var glowHeld as Boolean = false;
+    // What ended was a glow, and all that came in before is stored.
+    public var glowEnded as Boolean = false;
 
     public function initialize() {
     }
@@ -185,7 +189,7 @@ class FaceFacts {
     }
 
     public function quietPhone() as Boolean {
-        return heldSec > 0 && phoneAgoSec > 1800;
+        return (heldSec > 0 || glowHeld) && phoneAgoSec > 1800;
     }
 
     // The details page's next step, or null.
@@ -195,11 +199,11 @@ class FaceFacts {
                 return Face.str(launchBlockReason == VoiceProto.LAUNCH_FROM_POST_INSTALL ? Rez.Strings.StepTimeoutPostInstall : Rez.Strings.StepTimeout);
             case Face.REASON_MIC_PERMISSION: return Face.str(Rez.Strings.StepMicPermission);
             case Face.REASON_MIC_STALLED: return Face.str(Rez.Strings.StepMicStalled);
-            case Face.REASON_STORAGE_FULL: return Face.str(Rez.Strings.StepStorageFull);
+            case Face.REASON_STORAGE_FULL: return Face.str(glowEnded ? Rez.Strings.StepGlowFull : Rez.Strings.StepStorageFull);
             case Face.REASON_ENDED: return Face.str(Rez.Strings.StepEnded);
             case Face.REASON_PHONE_TOO_OLD: return Face.str(Rez.Strings.StepPhoneTooOld);
             case Face.REASON_WATCH_TOO_OLD: return Face.str(Rez.Strings.StepWatchTooOld);
-            case Face.REASON_MIC_STOPPED: return Face.str(Rez.Strings.StepMicStopped);
+            case Face.REASON_MIC_STOPPED: return Face.str(glowEnded ? Rez.Strings.StepGlowStopped : Rez.Strings.StepMicStopped);
         }
         if (phoneAgoSec == -1) {
             return Face.str(touchLocked ? Rez.Strings.StepNoPhoneLink : Rez.Strings.StepNoPhone);
@@ -211,7 +215,13 @@ class FaceFacts {
     }
 
     public function heldText() as String {
-        return heldSec < 0 ? Face.str(Rez.Strings.CouldntCheck) : Face.minutesText(heldSec);
+        if (heldSec < 0) {
+            return Face.str(Rez.Strings.CouldntCheck);
+        }
+        if (!glowHeld) {
+            return Face.minutesText(heldSec);
+        }
+        return heldSec == 0 ? Face.str(Rez.Strings.HeldGlow) : Face.fmt(Rez.Strings.HeldPlusGlow, Face.minutesText(heldSec));
     }
 
     public function phoneText() as String {
@@ -278,6 +288,19 @@ module FaceDraw {
     // Draws text centred, wrapped word by word to the screen's shape, from y down to at most maxY.
     // Returns the y below the last line drawn.
     function block(dc as Graphics.Dc, text as String, font as Graphics.FontType, color as Number, y as Number, maxY as Number, margin as Number) as Number {
+        var sy = lineStep(dc.getFontHeight(font));
+        var lines = wrap(dc, text, font, y, maxY, margin);
+        dc.setColor(color, Graphics.COLOR_TRANSPARENT);
+        for (var i = 0; i < lines.size(); i++) {
+            dc.drawText(dc.getWidth() / 2, y, font, lines[i], Graphics.TEXT_JUSTIFY_CENTER);
+            y += sy;
+        }
+        return y;
+    }
+
+    // The lines that block() draws.
+    function wrap(dc as Graphics.Dc, text as String, font as Graphics.FontType, y as Number, maxY as Number, margin as Number) as Array<String> {
+        var out = [] as Array<String>;
         var lh = dc.getFontHeight(font);
         var sy = lineStep(lh);
         var words = [] as Array<String>;
@@ -300,7 +323,6 @@ module FaceDraw {
         if (cur.length() > 0) {
             words.add(cur);
         }
-        dc.setColor(color, Graphics.COLOR_TRANSPARENT);
         var line = "";
         var k = 0;
         while (k <= words.size()) {
@@ -314,10 +336,10 @@ module FaceDraw {
                 continue;
             }
             if (y + lh > maxY) {
-                return y;
+                return out;
             }
             if (line.length() > 0) {
-                dc.drawText(dc.getWidth() / 2, y, font, line, Graphics.TEXT_JUSTIFY_CENTER);
+                out.add(line);
                 y += sy;
             }
             line = "";
@@ -328,7 +350,16 @@ module FaceDraw {
                 k++;
             }
         }
-        return y;
+        return out;
+    }
+
+    // Whether wrap() had no room for all of it. Every line but the last has given up one space.
+    function isCut(text as String, lines as Array<String>) as Boolean {
+        var n = lines.size() - 1;
+        for (var i = 0; i < lines.size(); i++) {
+            n += lines[i].length();
+        }
+        return n < text.length();
     }
 
     // Splits a line at the space nearest its middle.
@@ -608,13 +639,6 @@ module FaceDraw {
             y = block(dc, Face.str(Rez.Strings.TouchscreenLocked), Graphics.FONT_XTINY, headerColor, y, h / 2, rowMargin);
         }
         y += h / 90;
-        // Nothing held and nothing running: the row would only say zero.
-        if (f.engaged() || f.heldSec != 0) {
-            y = row(dc, Face.str(Rez.Strings.HeldOnWatch), f.heldText(), y, rowMargin);
-        }
-        y = row(dc, Face.str(Rez.Strings.PhoneCheckedIn), f.phoneText(), y, rowMargin);
-        y += h / 90;
-
         var lines = [] as Array<String>;
         var canLink = f.canLink();
         var link = f.linkLive();
@@ -637,6 +661,17 @@ module FaceDraw {
         if (link) {
             bottom = linkTop(h) - h / 60;
         }
+        // Nothing held and nothing running: the row would only say zero.
+        if (f.engaged() || f.heldSec != 0 || f.glowHeld) {
+            y = row(dc, Face.str(Rez.Strings.HeldOnWatch), f.heldText(), y, rowMargin);
+        }
+        // On a small screen what happened to a glow needs the room of the phone's row.
+        var below = y + 2 * lineStep(dc.getFontHeight(Graphics.FONT_XTINY)) + h / 90;
+        if (!f.glowEnded || !isCut(text, wrap(dc, text, Graphics.FONT_XTINY, below, bottom, margin))) {
+            y = row(dc, Face.str(Rez.Strings.PhoneCheckedIn), f.phoneText(), y, rowMargin);
+        }
+        y += h / 90;
+
         block(dc, text, Graphics.FONT_XTINY, Face.CALM, y, bottom, margin);
         if (link) {
             linkButton(dc);

@@ -329,6 +329,8 @@ class VoiceSnapshot {
     public var touchLocked as Boolean;
     public var interrupted as Boolean;
     public var launchBlockReason as Number;
+    public var glowHeld as Boolean;
+    public var glowEnded as Boolean; // by itself, and all that came in before is stored
 
     public function initialize(
         pPhase as Number,
@@ -346,7 +348,9 @@ class VoiceSnapshot {
         pTzLon100 as Number?,
         pTouchLocked as Boolean,
         pInterrupted as Boolean,
-        pLaunchBlockReason as Number
+        pLaunchBlockReason as Number,
+        pGlowHeld as Boolean,
+        pGlowEnded as Boolean
     ) {
         phase = pPhase;
         reason = pReason;
@@ -364,5 +368,7 @@ class VoiceSnapshot {
         touchLocked = pTouchLocked;
         interrupted = pInterrupted;
         launchBlockReason = pLaunchBlockReason;
+        glowHeld = pGlowHeld;
+        glowEnded = pGlowEnded;
     }
 }

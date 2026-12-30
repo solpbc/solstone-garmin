@@ -15,9 +15,9 @@ run_ciq() {
   fi
 }
 
-expected_tests=$(grep -c '(:test)' source/VoiceUnitTests.mc)
+expected_tests=$(cat source/*UnitTests.mc | grep -c '(:test)')
 if [[ "$expected_tests" -lt 1 ]]; then
-  echo "error: no (:test) functions found in source/VoiceUnitTests.mc" >&2
+  echo "error: no (:test) functions found in source/*UnitTests.mc" >&2
   exit 1
 fi
 
@@ -46,7 +46,7 @@ for dev in $TEST_DEVICES; do
     \"\$SDK/simulator\" >/tmp/sim-${dev}.log 2>&1 &
     SP=\$!
     sleep 10
-    timeout 60 monkeydo \"$prg\" \"$dev\" -t
+    timeout 900 monkeydo \"$prg\" \"$dev\" -t
     kill \$SP 2>/dev/null || true
     [ -n \"\$XP\" ] && kill \$XP 2>/dev/null || true
     wait \$SP 2>/dev/null || true

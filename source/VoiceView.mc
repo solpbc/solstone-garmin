@@ -17,6 +17,8 @@ module FaceSource {
         var start = snap.startEpoch;
         f.elapsedSec = start != null && now >= start ? now - start : 0;
         f.heldSec = snap.heldSec;
+        f.glowHeld = snap.glowHeld;
+        f.glowEnded = snap.glowEnded;
         f.capSec = snap.capSec;
         f.phoneConnected = snap.phoneLink;
         f.launchBlockReason = snap.launchBlockReason;
@@ -98,7 +100,7 @@ class VoiceView extends WatchUi.View {
             s += "," + point[0] + "," + point[1];
         }
         if (_details) {
-            s += "," + Face.elapsedText(f.elapsedSec) + "," + f.heldText() + "," + f.phoneText() + "," + f.quietPhone();
+            s += "," + Face.elapsedText(f.elapsedSec) + "," + f.heldText() + "," + f.phoneText() + "," + f.quietPhone() + "," + f.glowEnded;
         }
         return s;
     }
@@ -183,9 +185,11 @@ class VoiceView extends WatchUi.View {
 class VoiceInputDelegate extends WatchUi.BehaviorDelegate {
     private var _ctrl as VoiceController;
     private var _view as VoiceView;
+    private var _finger as Finger;
 
     public function initialize(ctrl as VoiceController, view as VoiceView) {
         BehaviorDelegate.initialize();
+        _finger = new Finger();
         _ctrl = ctrl;
         _view = view;
     }
@@ -308,11 +312,33 @@ class VoiceInputDelegate extends WatchUi.BehaviorDelegate {
         return true;
     }
 
+    // The UP key, or a swipe down. Only the swipe opens a glow, and never from the details.
     public function onPreviousPage() as Boolean {
-        if (!_view.takesWakePress()) {
+        pageBack(_finger.lifted() != null);
+        return true;
+    }
+
+    // False, or the swipe never arrives.
+    public function onDrag(evt as WatchUi.DragEvent) as Boolean {
+        _finger.onDrag(evt);
+        return false;
+    }
+
+    public function pageBack(swiped as Boolean) as Void {
+        if (_view.takesWakePress()) {
+            return;
+        }
+        var page = (swiped && !_view.isDetails()) ? _ctrl.openGlow() : null;
+        if (page != null) {
+            show(page);
+        } else {
             leaveDetails();
         }
-        return true;
+    }
+
+    // A test has no screen to push it on.
+    protected function show(page as GlowPage) as Void {
+        WatchUi.pushView(page, new GlowPageDelegate(page), WatchUi.SLIDE_DOWN);
     }
 
     // Once the owner has read why the last session ended, the face goes back to start.
