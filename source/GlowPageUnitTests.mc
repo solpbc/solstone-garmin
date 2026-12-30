@@ -1136,6 +1136,11 @@ function testGlowLabelsFit(logger as Test.Logger) as Boolean {
     testLabelsFit(t.page(), testNotes([] as GlowRaw, [] as Array<GlowNote>), logger, out);
     logger.debug(out[0] + " labels");
     Test.assertEqual(out[1], 0);
+    Test.assertEqual(t.page().fitted("today is a hard day"), "today is\na hard day");
+    Test.assertEqual(t.page().fitted("happy"), "happy");
+    var cut = t.page().fitted("Bartholomew Featherstonehaugh"); // its second half is too long for a line
+    logger.debug(cut);
+    Test.assert(cut.find("…") != null);
     return true;
 }
 

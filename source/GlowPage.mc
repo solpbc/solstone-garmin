@@ -48,6 +48,8 @@ class GlowPage extends WatchUi.View {
     private const DIM_MOVES_MS as Number = 60000;
     private const PER_PAGE as Number = 4;
     private const MOST_DOTS as Number = 8;       // more don't fit beside the choices on a round screen
+    private const STAR_ABOVE as Number = 5;      // in glow-cores.json
+    private const STAR_BELOW as Number = 8;
     private const EDGE as Number = 2;            // around words on a picture, in pixels
     private const CENTRE as Number = Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER;
     private const STARS_SPOTS as Array<Array<Number>> = [[50, 38], [42, 58], [58, 30], [54, 64]];
@@ -209,11 +211,26 @@ class GlowPage extends WatchUi.View {
         }
     }
 
-    // A label in at most two lines for its box. Only an owner's own long words don't fit whole.
+    // A label in at most two lines for its box, of about the same length if they fit. Only an owner's own long words
+    // don't fit whole.
     public function fitted(label as String) as String {
         var b = box(0);
-        var fit = Graphics.fitTextToArea(label, Graphics.FONT_XTINY, b[2] - _w / 50, b[3], true);
-        return (fit != null) ? fit : label;
+        var w = b[2] - _w / 50;
+        var fit = Graphics.fitTextToArea(label, Graphics.FONT_XTINY, w, b[3], true);
+        if (fit == null) {
+            return label;
+        }
+        if (fit.find("\n") != null) {
+            var two = FaceDraw.split(label);
+            if (two.size() == 2 && isLine(two[0], w, b[3] / 2) && isLine(two[1], w, b[3] / 2)) {
+                return two[0] + "\n" + two[1];
+            }
+        }
+        return fit;
+    }
+
+    private function isLine(text as String, w as Number, h as Number) as Boolean {
+        return Graphics.fitTextToArea(text, Graphics.FONT_XTINY, w, h, false) != null;
     }
 
     // [x, y, width, height] of one of the four places for a choice.
@@ -732,7 +749,11 @@ class GlowPage extends WatchUi.View {
     // [x, y, smallest radius, largest, colour on paper, on night], in 3200ths of the screen's longer side.
     private function drawCores(dc as Graphics.Dc, paper as Boolean) as Void {
         var side = (_w > _h) ? _w : _h;
+        var skip = paper ? null : starByWords();
         for (var i = 0; i < _cores.size(); i++) {
+            if (i == skip) {
+                continue;
+            }
             var c = _cores[i];
             var period = 7000 + 900 * (i % 5);
             var at = (_clock + i * 1300) % period * 2;
@@ -743,6 +764,15 @@ class GlowPage extends WatchUi.View {
             dc.fillCircle((_w - side) / 2 + c[0] * side / 3200, (_h - side) / 2 + c[1] * side / 3200,
                 (c[2] + (c[3] - c[2]) * at / period) * side / 3200 + (_mip ? 0 : 1));
         }
+    }
+
+    // In Stars one core is beside the words at the top and one beside those at the bottom, where they read as a comma
+    // or a full stop. The one that would now is not drawn.
+    private function starByWords() as Number? {
+        if (isGarden() || _note != null) {
+            return null;
+        }
+        return isTheFour() ? ((canReturn() || _returning) ? STAR_BELOW : null) : STAR_ABOVE;
     }
 
     private function drawRing(dc as Graphics.Dc, paper as Boolean) as Void {
@@ -871,17 +901,21 @@ class GlowPage extends WatchUi.View {
     private function drawStrip(dc as Graphics.Dc) as Void {
         var y = _h * 82 / 100;
         var lh = dc.getFontHeight(Graphics.FONT_XTINY);
-        if (canReturn()) {
-            var text = say(Rez.Strings.GlowReturn);
-            if (_mark == MARK_RETURN) {
-                var w = dc.getTextWidthInPixels(text, Graphics.FONT_XTINY) + _w / 12;
+        if (canReturn() || _returning) {
+            var text = say(_returning ? Rez.Strings.GlowWaiting : Rez.Strings.GlowReturn);
+            var w = dc.getTextWidthInPixels(text, Graphics.FONT_XTINY) + _w / 12;
+            if (_mark == MARK_RETURN && !_returning) {
                 button(dc, [(_w - w) / 2, y - lh / 2, w, lh], text, Graphics.FONT_XTINY, true);
-            } else {
-                onPicture(dc, _w / 2, y, Graphics.FONT_XTINY, text, ink(false), false);
+                return;
             }
+            if (_mip) { // 64 colours have no soft stars, so the words need more than an edge
+                dc.setColor(0x000000, Graphics.COLOR_TRANSPARENT);
+                dc.fillRoundedRectangle((_w - w) / 2, y - lh / 2, w, lh, lh / 3);
+            }
+            onPicture(dc, _w / 2, y, Graphics.FONT_XTINY, text, ink(false), false);
             return;
         }
-        var why = _returning ? say(Rez.Strings.GlowWaiting) : whyText();
+        var why = whyText();
         if (why == null) {
             return;
         }
