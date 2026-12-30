@@ -45,6 +45,7 @@ class VoiceOggSplitter {
     private var _outPageSeq as Number = 2;
     private var _rotateAfterPage as Boolean = false;
     private var _dropUntilNextPage as Boolean = false;
+    private var _rewritten as Number = 0;
 
     public function initialize() {
         _hdrBuf = new [27]b;
@@ -94,6 +95,8 @@ class VoiceOggSplitter {
     public function isHeaderReady() as Boolean { return _headerReady; }
     public function isPendingHeaderEmit() as Boolean { return _needEmitHeader; }
     public function isRebasing() as Boolean { return _rebasing; }
+    // Pages given a new header and sum so far, which is most of what a page costs.
+    public function pagesRewritten() as Number { return _rewritten; }
 
     // Exact RFC 7845 48 kHz Ogg Opus audio duration (ms) delivered in the current segment,
     // or -1 when not tracking an active Ogg stream past OpusHead/OpusTags.
@@ -378,6 +381,7 @@ class VoiceOggSplitter {
                 _outPageSeq++;
             }
             patchHeaderAndCrc(_hdrBuf, newHtype, newGran, newSeq, totalPageLen);
+            _rewritten++;
         }
 
         var outHdr = combineHeaderAndLace();

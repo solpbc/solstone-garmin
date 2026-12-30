@@ -54,6 +54,16 @@ class VoiceCaptureCallbacks {
         return item;
     }
 
+    public function hasPending() as Boolean { return rIdx != wIdx; }
+
+    // Chunks with no open clip to belong to. Counted, never carried into the next clip.
+    public function discardPending() as Void {
+        while (rIdx != wIdx) {
+            pop();
+            dropped++;
+        }
+    }
+
     public function resetFlags() as Void {
         completeFlag = false;
         errFlag = false;
@@ -78,6 +88,9 @@ class VoiceCaptureEngine {
     private const RATE_MIN_PCT as Number = 70;        // < 70% of nominal Opus byte rate flags degraded capture
     private const SHORT_AUDIO_TOLERANCE_MS as Number = 5000; // > 5s audio shortfall behind wall clock marks window short
     private const SHORT_PARTIAL_MAX_MS as Number = 297000;   // Cap clamped partial relMs so phone +2.5s rounding stays < 300s
+    // The watch ends an app at 240,000 steps in one call, and the clip's end would go with it. In the simulator
+    // 18 rewritten pages fit and 24 do not. Only the app closing with a long queue ever reaches this.
+    private const CLOSE_MAX_PAGES as Number = 14;
     private const SEAL_MIN_PCT as Number = 85;        // Non-Ogg passthrough fallback: < 85% expected bytes forces partial seal
     private const SETTLE_MS as Number = 300;
     private const REINIT_SETTLE_MS as Number = 1000;
@@ -106,6 +119,7 @@ class VoiceCaptureEngine {
     private var _rateDegraded as Boolean = false;
     private var _interrupted as Boolean = false;
     private var _segRecoveryDone as Boolean = false;
+    private var _segRefused as Boolean = false; // Storage refused a chunk: nothing later may join this clip after the hole
     private var _degradedStreak as Number = 0;
     private var _pendingReinit as Boolean = false;
     private var _reinitCount as Number = 0;
@@ -134,14 +148,12 @@ class VoiceCaptureEngine {
     public function isRateDegraded() as Boolean { return _rateDegraded; }
     public function segId() as Number { return _segId; }
     public function segEpoch() as Number { return _segEpoch; }
-    public function tzOffsetMin() as Number { return _tzOffsetMin; }
     public function segsCompleted() as Number { return _segsCompleted; }
     public function degradedStreak() as Number { return _degradedStreak; }
     public function reinitCount() as Number { return _reinitCount; }
     public function droppedChunks() as Number { return _cb.dropped; }
     public function lastError() as Number { return _lastFailureErr; }
     public function stopEndReason() as Number { return _stopEndReason; }
-    public function rateKhz() as Number { return _rateKhz; }
 
     public function nominalBytesPerSec() as Number {
         return (_rateKhz == 8) ? 2700 : 3600;
@@ -171,14 +183,6 @@ class VoiceCaptureEngine {
         return relMs;
     }
 
-    public function segElapsedMs() as Number {
-        if (_state == CAP_IDLE) {
-            return 0;
-        }
-        var dt = System.getTimer() - _segStartMs;
-        return (dt > 0) ? dt : 0;
-    }
-
     public function startSession(startSegId as Number) as Boolean {
         _segId = startSegId;
         _wantStopAll = false;
@@ -206,14 +210,19 @@ class VoiceCaptureEngine {
         }
     }
 
-    public function forceStopImmediate() as Void {
+    // The app is closing: stop the microphone and store what it delivered before going idle.
+    public function closeNow(ring as VoiceStorageRing) as Void {
+        var open = (_state == CAP_RUNNING || _state == CAP_STOPPING);
         _wantStopAll = true;
-        _interrupted = false;
         try {
             if (Capture.getState() == Capture.CAPTURE_CAPTURING) {
                 Capture.stop();
             }
         } catch (_) {}
+        if (open) {
+            closeSegment(ring, System.getTimer());
+        }
+        _interrupted = false;
         _state = CAP_IDLE;
     }
 
@@ -288,6 +297,7 @@ class VoiceCaptureEngine {
         _ogg.reset();
         _segHasFirstChunk = false;
         _segRecoveryDone = false;
+        _segRefused = false;
         _segBytes = 0;
         _rateWinStarted = false;
         _rateWinMs = 0;
@@ -297,6 +307,7 @@ class VoiceCaptureEngine {
         _segStartMs = System.getTimer();
         _lastChunkMs = _segStartMs;
         // Preserve _stalled, _rateDegraded, and _degradedStreak across recovery restarts until real full-rate audio resumes.
+        _cb.discardPending();
         try {
             Capture.start();
             _state = CAP_RUNNING;
@@ -375,9 +386,43 @@ class VoiceCaptureEngine {
         var reportMs = honestSegDurationMs(relEnd);
         var shortAudio = (reportMs < relEnd);
         var isPartial = _stalled || _rateDegraded || shortAudio || (relEnd < (VoiceProto.SEG_DURATION_MS - 5000));
-        ring.flushSegmentTail(_rateKhz, _segId, _segEpoch, _tzOffsetMin, reportMs, isPartial);
+        ring.flushSegmentTail(reportMs, isPartial);
         _ogg.forcePrepareNextSegment();
         onOggSegmentRotated(now);
+    }
+
+    private function takeChunk(chunk as ByteArray, rotate as Boolean, ring as VoiceStorageRing, now as Number) as Boolean {
+        if (!_segRefused && _ogg.feed(chunk, rotate, self, ring, now)) {
+            return true;
+        }
+        _segRefused = true;
+        _cb.dropped++;
+        return false;
+    }
+
+    // Store everything the microphone has handed over for the open clip, then seal it with FLAG_SEG_END.
+    // False when there was no audio, or Storage refused and the ring still owes the closing slab.
+    private function closeSegment(ring as VoiceStorageRing, now as Number) as Boolean {
+        var rewritten = _ogg.pagesRewritten();
+        var c = _cb.pop();
+        while (c != null) {
+            if (_ogg.pagesRewritten() - rewritten >= CLOSE_MAX_PAGES) {
+                _segRefused = true; // the rest is counted as dropped
+            }
+            if (c.size() > 0) {
+                _sessionHasFirstChunk = true;
+                takeChunk(c, false, ring, now);
+            }
+            c = _cb.pop();
+        }
+        if (!_segHasFirstChunk && !ring.hasStagedAudio()) {
+            return false;
+        }
+        var relEnd = now - _segStartMs;
+        var reportMs = honestSegDurationMs(relEnd);
+        var shortAudio = (reportMs < relEnd);
+        var isPartial = _wantStopAll || _interrupted || _stalled || _rateDegraded || shortAudio || (relEnd < (VoiceProto.SEG_DURATION_MS - 5000));
+        return ring.flushSegmentTail(reportMs, isPartial);
     }
 
     // Master 250ms tick: drains ISR ring through VoiceOggSplitter into Storage, enforces continuous
@@ -389,6 +434,9 @@ class VoiceCaptureEngine {
         _segSealedInTick = false;
 
         // 1. Drain buffered chunks from ISR-minimal ring through VoiceOggSplitter (bounded to <=8 chunks/tick)
+        if (_state != CAP_RUNNING && _state != CAP_STOPPING) {
+            _cb.discardPending();
+        }
         var drained = 0;
         while (drained < 8) {
             var chunk = _cb.pop();
@@ -411,10 +459,15 @@ class VoiceCaptureEngine {
             }
             _rateWinBytes += chunk.size();
             var wantOggRotate = (_state == CAP_RUNNING) && ((now - _segStartMs) >= VoiceProto.SEG_DURATION_MS);
-            if (!_ogg.feed(chunk, wantOggRotate, self, ring, now)) {
+            if (!takeChunk(chunk, wantOggRotate, ring, now)) {
                 stopSession(VoiceProto.END_STORAGE_FULL);
                 break;
             }
+        }
+
+        // A clip closes only once its queue is empty, over as many ticks as that takes.
+        if (_cb.hasPending() && !_segRefused) {
+            return _segSealedInTick;
         }
 
         // 2. State machine transitions (never called inside Capture.Callbacks)
@@ -426,8 +479,8 @@ class VoiceCaptureEngine {
                 VoiceProto.vlog("SV cap err=" + err);
                 if (err == (Capture.CAPTURE_ERR_BACKGROUNDED as Number)) {
                     // Temporary OS interruption: seal partial prefix, keep session active & interrupted, retry when active
-                    ring.flushSegmentTail(_rateKhz, _segId, _segEpoch, _tzOffsetMin, honestSegDurationMs(segElapsedMs()), true);
                     _interrupted = true;
+                    closeSegment(ring, now);
                     _state = CAP_INTERRUPTED;
                     _stateMs = now;
                     return _segSealedInTick;
@@ -494,24 +547,7 @@ class VoiceCaptureEngine {
             }
         } else if (_state == CAP_STOPPING) {
             if (_cb.completeFlag || _cb.errFlag || ((now - _stateMs) >= STOP_TIMEOUT_MS)) {
-                var drainedFinal = 0;
-                while (drainedFinal < 16) {
-                    var c = _cb.pop();
-                    if (c == null) {
-                        break;
-                    }
-                    drainedFinal++;
-                    if (c.size() > 0) {
-                        _sessionHasFirstChunk = true;
-                        _ogg.feed(c, false, self, ring, now);
-                    }
-                }
-                if (_segHasFirstChunk || ring.hasStagedAudio()) {
-                    var relEnd = now - _segStartMs;
-                    var reportMs = honestSegDurationMs(relEnd);
-                    var shortAudio = (reportMs < relEnd);
-                    var isPartial = _wantStopAll || _stalled || _rateDegraded || shortAudio || (relEnd < (VoiceProto.SEG_DURATION_MS - 5000));
-                    ring.flushSegmentTail(_rateKhz, _segId, _segEpoch, _tzOffsetMin, reportMs, isPartial);
+                if (closeSegment(ring, now)) {
                     _segsCompleted++;
                     _segSealedInTick = true;
                 }
@@ -570,6 +606,7 @@ class VoiceCaptureEngine {
         _sessionHasFirstChunk = false;
         _segHasFirstChunk = false;
         _segRecoveryDone = false;
+        _segRefused = false;
         _stalled = false;
         _rateDegraded = false;
         _interrupted = false;
@@ -600,6 +637,11 @@ class VoiceCaptureEngine {
         if (_rateWinStarted) {
             _rateWinMs -= winDeltaMs;
         }
+    }
+
+    (:debug)
+    public function testBackdateState(deltaMs as Number) as Void {
+        _stateMs -= deltaMs;
     }
 
     (:debug)

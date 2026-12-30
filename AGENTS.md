@@ -34,7 +34,13 @@ machine names, and signing keys. Reference only public files in this repository
   audio duration (capped at 297 s on clamped short windows so downstream phone
   rounding never labels a short window `_300`). Empty 0-byte audio chunks must
   never reset the stall watchdog. Never overwrite or clear unconfirmed audio
-  when storage fills.
+  when storage fills. End every clip through `closeSegment()`, which stores all
+  chunks already delivered for it and seals exactly one `FLAG_SEG_END`; no chunk
+  may carry over into the next clip or join a clip after a refused chunk.
+- **Keep every call short.** The watch ends an app that runs 240,000 steps in one
+  call, and unit tests do not enforce that. Close a clip only once its queue has
+  drained, 8 callbacks a tick. Restore a lost cursor in capped passes. Only
+  `closeNow()` has to finish in one call, so it stops at `CLOSE_MAX_PAGES`.
 - **Enforce the strict 3-permission allowlist.** Declare only `AudioInput`,
   `Background`, and `Communications` in `manifest.xml` (`scripts/check-format.sh`
   enforces this allowlist in `make format-check`). Never add `Sensor`,
@@ -93,7 +99,12 @@ device-specific launch crashes:
    mix `makeWebRequest` with `transmit` during audio delivery.
 4. **No concurrent `Storage` key races and no per-slab `deleteValue()`:**
    - Foreground is sole writer of slots `0..959` and `K_FG_META (-1)`;
-     background is sole writer of `K_BG_META (-2)`.
+     background is sole writer of `K_BG_META (-2)`. The one exception is the
+     foreground resetting an acknowledgement from an older numbering, at launch
+     or just before a slab write, never from `onStorageChanged()`.
+   - A slot that cannot be read is not an empty slot. Restore the head from the
+     slots, and while one that decides it is unreadable (`isHeld()`) write and
+     clear nothing.
    - Disarm 5-minute background temporal wakes (`Background.deleteTemporalEvent()`)
      on launch, throughout active `Audio.Capture`, and on clean `onStop()` when
      `pendingCount() == 0` so the 64 KB background VM never wakes concurrently

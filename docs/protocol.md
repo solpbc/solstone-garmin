@@ -7,9 +7,11 @@ local link-status frames (`SLVS`).
 
 ## 1. Design Constraints
 
-- **Universal 8 KiB slab quantum:** Normal slabs flush once staged mono 16 kHz
-  Ogg Opus payload reaches `>= 8,192 B` (chunk-aligned to ~9.05 KB average)
-  plus a 28-byte big-endian header; segment-end (`FLAG_SEG_END`) and shutdown
+- **Universal 8 KiB slab quantum:** Once the staged mono 16 kHz Ogg Opus payload
+  reaches `>= 8,192 B` (chunk-aligned to ~9.05 KB average), the slab goes out
+  with a 28-byte big-endian header when the next chunk arrives. The newest chunk
+  therefore always stays staged, so `FLAG_SEG_END` always has audio to travel
+  with and every segment ends in exactly one closing slab; segment-end (`FLAG_SEG_END`) and shutdown
   or interruption tail slabs (`FLAG_SEG_PARTIAL`) may be shorter. This fits
   inside the 64 KB background `ServiceDelegate` memory budget (accounting for
   2-3x transient serialization overhead) while keeping framing overhead low
@@ -29,7 +31,24 @@ local link-status frames (`SLVS`).
   - Key `-5` (`K_SESSION_META`, foreground sole writer):
     `[lastEndReason, lastEndEpoch, phoneProtoVer, phoneEverAcked, lastPhoneAckEpoch, tzLat100, tzLon100]`.
   - Effective confirmed acknowledgement across both VMs is
-    `max(fgAckedSeq, bgAckedSeq)`.
+    `max(fgAckedSeq, bgAckedSeq)`. A `bgAckedSeq` at or above `headSeq` belongs
+    to an older numbering and confirms nothing. The foreground resets it before
+    it writes another slab.
+- **The slots are the truth, the cursor is a hint:** A slab is written before
+  `K_FG_META`, so an exit between the two leaves slabs past the saved head. On
+  launch the foreground reads on from the saved head until a slot does not hold
+  the next sequence. If `K_FG_META` is missing, short, malformed, unreadable or
+  all zeros, it rebuilds `headSeq` and `fgAckedSeq` from the one unbroken run in
+  the slots, and slabs the phone already has may be sent again. The rebuilt head
+  is exact, or `0` for an empty ring: the phone treats `0` as a restart. Long
+  runs are read in slices on the master timer.
+- **Unreadable is not empty:** If a slot that decides the head cannot be read or
+  holds a damaged slab, the watch holds: it writes and clears nothing, does not
+  start a session, and tries again every 5 s and at each start press.
+- **Room to close:** A clip stops taking audio at 958 waiting slabs. The last two
+  slots are kept for its closing slabs. A closing slab that `Storage` refuses
+  stays in RAM with its last chunk and its flags, is tried again every 5 s and
+  when the app closes, and goes out before any newer clip.
 - **Zero-gap empty-window compaction:** Per-slab `Storage.deleteValue()` leaves
   tombstones that trigger multi-second synchronous compaction pauses on flash.
   Instead, after 120 slabs (~1.05 MB, every ~5 minutes), the watch drains its

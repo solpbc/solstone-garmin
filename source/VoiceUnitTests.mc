@@ -117,6 +117,11 @@ function testStorageRingSpscAndCompaction(logger as Test.Logger) as Boolean {
     for (var c = 0; c < 4; c++) {
         Test.assert(ring.appendChunk(chunk2k, 16, 1, 1795651200, -420, c * 500, c == 0));
     }
+    Test.assertEqual(ring.headSeq(), 0); // full, and kept until the next chunk arrives
+
+    // Partial tail flush (< 8192 B) stamps FLAG_SEG_END | FLAG_SEG_PARTIAL
+    var tail512 = new [512]b;
+    Test.assert(ring.appendChunk(tail512, 16, 1, 1795651200, -420, 2000, false));
     Test.assertEqual(ring.headSeq(), 1);
     Test.assertEqual(ring.pendingCount(), 1);
 
@@ -126,10 +131,7 @@ function testStorageRingSpscAndCompaction(logger as Test.Logger) as Boolean {
     Test.assertEqual((s0 as ByteArray)[0], 0x53);
     Test.assertEqual((s0 as ByteArray)[3], 0x33);
 
-    // Partial tail flush (< 8192 B) stamps FLAG_SEG_END | FLAG_SEG_PARTIAL
-    var tail512 = new [512]b;
-    Test.assert(ring.appendChunk(tail512, 16, 1, 1795651200, -420, 2000, false));
-    Test.assert(ring.flushSegmentTail(16, 1, 1795651200, -420, 2500, true));
+    Test.assert(ring.flushSegmentTail(2500, true));
     Test.assertEqual(ring.headSeq(), 2);
     var s1 = ring.readSlab(1) as ByteArray;
     Test.assertEqual(s1.size(), VoiceProto.HDR_SIZE + 512);
@@ -156,35 +158,51 @@ function testStorageRingSpscAndCompaction(logger as Test.Logger) as Boolean {
 (:test)
 function testFullRingNeverOverwritesUndelivered(logger as Test.Logger) as Boolean {
     Storage.clearValues();
+    var open = VoiceProto.RING_CAP - 2; // two slots stay free to close the clip
     var ring = new VoiceStorageRing();
     var chunk8k = new [8192]b;
-    for (var i = 0; i < VoiceProto.RING_CAP; i++) {
+    for (var i = 0; i <= open; i++) {
+        chunk8k = new [8192]b;
         chunk8k[0] = i & 0xFF;
         chunk8k[1] = (i >> 8) & 0xFF;
+        Test.assert(!ring.isFull());
         Test.assert(ring.appendChunk(chunk8k, 16, 1, 1795651200, -420, i * 2000, i == 0));
     }
-    Test.assertEqual(ring.pendingCount(), VoiceProto.RING_CAP);
-    Test.assert(!ring.isFull());
-
-    // Slab RING_CAP + 1 must fail honestly and leave slot 0 untouched
-    chunk8k[0] = 0xEE;
-    chunk8k[1] = 0xEE;
-    Test.assert(!ring.appendChunk(chunk8k, 16, 1, 1795651200, -420, 999999, false));
+    Test.assertEqual(ring.pendingCount(), open);
     Test.assert(ring.isFull());
-    Test.assertEqual(ring.headSeq(), VoiceProto.RING_CAP);
 
+    // The next chunk must fail honestly and leave slot 0 untouched
+    var extra = new [8192]b;
+    extra[0] = 0xEE;
+    extra[1] = 0xEE;
+    Test.assert(!ring.appendChunk(extra, 16, 1, 1795651200, -420, 999999, false));
+    Test.assertEqual(ring.headSeq(), open);
+
+    // The clip still closes, on the last chunk that was accepted
+    Test.assert(ring.flushSegmentTail(999999, true));
+    Test.assertEqual(ring.headSeq(), open + 1);
+    var ends = 0;
+    for (var e = 0; e <= open; e++) {
+        if (((ring.readSlab(e) as ByteArray)[5] & VoiceProto.FLAG_SEG_END) != 0) {
+            ends++;
+        }
+    }
+    Test.assertEqual(ends, 1);
+    Test.assert(((ring.readSlab(open) as ByteArray)[5] & VoiceProto.FLAG_SEG_END) != 0);
     var slot0 = ring.readSlab(0) as ByteArray;
     Test.assertEqual(slot0[VoiceProto.HDR_SIZE], 0x00);
     Test.assertEqual(slot0[VoiceProto.HDR_SIZE + 1], 0x00);
 
-    // After ACK frees slot 0, full flag clears and wraparound write succeeds
-    Test.assert(ring.onAckConfirmed(0));
+    // Acks free room: full clears and writing wraps past the last slot
+    Test.assert(ring.onAckConfirmed(3));
     Test.assert(!ring.isFull());
-    Test.assert(ring.appendChunk(chunk8k, 16, 1, 1795651200, -420, 999999, false));
+    for (var j = 0; j < 3; j++) {
+        Test.assert(ring.appendChunk(new [8192]b, 16, 2, 1795651500, -420, j * 2000, j == 0));
+    }
     Test.assertEqual(ring.headSeq(), VoiceProto.RING_CAP + 1);
 
     Storage.clearValues();
-    logger.debug("Full-ring protection & post-ACK wraparound verified across RING_CAP+1 slabs");
+    logger.debug("Full-ring protection, closing slots & post-ACK wraparound verified");
     return true;
 }
 
@@ -196,6 +214,7 @@ function testCompactionOnlyWhenEmpty(logger as Test.Logger) as Boolean {
     for (var i = 0; i < 120; i++) {
         Test.assert(ring.appendChunk(chunk8k, 16, 1, 1795651200, -420, i * 2000, i == 0));
     }
+    Test.assert(ring.flushSegmentTail(240000, true));
     Test.assert(ring.needsCompaction());
     // Must NOT compact while slabs remain unacknowledged
     ring.maybeCompactIfEmpty(1, 1, 1795651200);
@@ -285,6 +304,7 @@ function testUnexpectedExitRecovery(logger as Test.Logger) as Boolean {
     for (var i = 0; i < 3; i++) {
         Test.assert(ring.appendChunk(chunk8k, 16, 7, 1795651200, -420, i * 2000, i == 0));
     }
+    Test.assert(ring.flushSegmentTail(6000, true));
     ring.persistFgMeta(1, 7, 1795651200);
 
     // Fresh VoiceController open must report END_UNEXPECTED, reset fgActive=0, never auto-start, keep 3 slabs
@@ -509,7 +529,7 @@ class TestCapture extends VoiceCaptureEngine {
 
     public function onAppActive() as Void {
         if (resumeFails) {
-            forceStopImmediate();
+            closeNow(new VoiceStorageRing());
         }
     }
 
@@ -521,8 +541,14 @@ class TestCapture extends VoiceCaptureEngine {
 // Sends nothing: a transmit from inside a unit test hangs the simulator.
 (:debug)
 class TestTransport extends VoiceTransport {
+    public var status as ByteArray?;
+
     public function initialize() {
         VoiceTransport.initialize();
+    }
+
+    public function queueStatus(frame as ByteArray) as Void {
+        status = frame;
     }
 
     public function tick(ring as VoiceStorageRing, requireFullBurst as Boolean) as Void {
@@ -901,6 +927,7 @@ function testContinuousSoftRotationAndSafetyValve(logger as Test.Logger) as Bool
     // Next audio chunks open seg 21 with FLAG_SEG_START
     eng.testCallbacks().onData(chunk8k);
     eng.testCallbacks().onData(new [1000]b);
+    eng.testCallbacks().onData(new [1000]b); // the full stage goes out with the next chunk
     eng.tick(ring);
     var seg21Slab = ring.readSlab(sealSeq + 1) as ByteArray;
     Test.assertEqual(seg21Slab.decodeNumber(Lang.NUMBER_FORMAT_UINT16, decOpts).toNumber(), 21);
@@ -1002,13 +1029,16 @@ function testReassembleSegFromRing(ring as VoiceStorageRing, targetSegId as Numb
     var out = new [0]b;
     var sawStart = false;
     var sawEnd = false;
+    var ends = 0;
     var count = 0;
     var head = ring.headSeq();
-    for (var seq = 0; seq < head; seq++) {
+    var seqOpts = { :offset => 8, :endianness => Lang.ENDIAN_BIG };
+    for (var seq = (head > VoiceProto.RING_CAP) ? (head - VoiceProto.RING_CAP) : 0; seq < head; seq++) {
         var slab = ring.readSlab(seq);
         if (slab == null) {
             continue;
         }
+        Test.assertEqual(slab.decodeNumber(Lang.NUMBER_FORMAT_UINT32, seqOpts).toNumber(), seq);
         var sid = slab.decodeNumber(Lang.NUMBER_FORMAT_UINT16, segOpts).toNumber();
         if (sid != targetSegId) {
             continue;
@@ -1017,9 +1047,14 @@ function testReassembleSegFromRing(ring as VoiceStorageRing, targetSegId as Numb
             sawStart = ((slab[5] & VoiceProto.FLAG_SEG_START) != 0);
         }
         sawEnd = ((slab[5] & VoiceProto.FLAG_SEG_END) != 0);
+        if (sawEnd) {
+            ends++;
+        }
         out.addAll(slab.slice(VoiceProto.HDR_SIZE, slab.size()));
         count++;
     }
+    Test.assert(ends <= 1);
+    Test.assert(ends == 0 || sawEnd); // the one FLAG_SEG_END is on the last slab
     return { "bytes" => out, "start" => sawStart, "end" => sawEnd, "count" => count };
 }
 
@@ -1440,8 +1475,8 @@ function testOggGranuleEdgeCasesAndResets(logger as Test.Logger) as Boolean {
     engStop.tick(ringStop);
     engStop.testBackdateTimers(124000, 0);
     engStop.stopSession(VoiceProto.END_USER_STOP);
-    // Queue 8 filler pages (consumed by tick()'s top-of-tick drained < 8 loop) followed by the
-    // 4,254,264l (88,630 ms) page + continuation page (-1l) so CAP_STOPPING's drain loop genuinely drains them.
+    // Queue 8 filler pages, which one tick drains, followed by the 4,254,264l (88,630 ms) page + continuation
+    // page (-1l), so the clip closes on the next tick.
     var tinyAud = new [16]b;
     for (var fi = 0; fi < 8; fi++) {
         engStop.testCallbacks().onData(testBuildSyntheticOggPage(0x00, ((fi + 2).toLong()) * 48000l, serial, 3 + fi, tinyAud));
@@ -1449,6 +1484,7 @@ function testOggGranuleEdgeCasesAndResets(logger as Test.Logger) as Boolean {
     engStop.testCallbacks().onData(testBuildSyntheticOggPage(0x00, 4254264l, serial, 11, smallAud));
     engStop.testCallbacks().onData(testBuildSyntheticOggPage(0x01, -1l, serial, 12, smallAud));
     engStop.testCallbacks().onComplete();
+    Test.assert(!engStop.tick(ringStop));
     Test.assert(engStop.tick(ringStop));
     var s100 = ringStop.readSlab(ringStop.headSeq() - 1) as ByteArray;
     Test.assert((s100[5] & VoiceProto.FLAG_SEG_END) != 0);
@@ -1596,7 +1632,7 @@ function testTransportAsksAboutThePhoneOnlyWhenItMatters(logger as Test.Logger) 
     // Nothing waiting, then less than a full burst during a session.
     tx.tick(ring, false);
     var chunk = new [VoiceProto.SLAB_TARGET_BYTES]b;
-    for (var i = 0; i < VoiceProto.BURST_SLABS - 1; i++) {
+    for (var i = 0; i < VoiceProto.BURST_SLABS; i++) { // the newest chunk stays staged
         Test.assert(ring.appendChunk(chunk, 16, 1, 1795651200, 0, i * 2000, i == 0));
     }
     tx.tick(ring, true);
@@ -1688,4 +1724,906 @@ function testDrawFresh(view as VoiceView, dc as Graphics.Dc) as Void {
         }
     }
     Test.assert(false);
+}
+
+(:debug)
+function testFinishWalk(ring as VoiceStorageRing) as Boolean {
+    var t0 = System.getTimer();
+    while (ring.isHeld() && System.getTimer() - t0 < 5000) {
+        ring.retryDeferred(true);
+    }
+    return !ring.isHeld();
+}
+
+// Storage that can refuse one key's reads, or slab writes after the first few.
+(:debug)
+class TestRing extends VoiceStorageRing {
+    public var badReadKey as Number?;
+    public var refuseSlabs as Boolean = false;
+    public var refuseBgMeta as Boolean = false;
+    public var allowSlabs as Number = 0;
+
+    public function initialize(key as Number?) {
+        badReadKey = key;
+        VoiceStorageRing.initialize();
+    }
+
+    protected function readValue(key as Number) as Object? {
+        if (badReadKey != null && key == badReadKey) {
+            throw new Lang.Exception();
+        }
+        return VoiceStorageRing.readValue(key);
+    }
+
+    protected function deleteValue(key as Number) as Void {
+        if (refuseBgMeta) {
+            throw new Lang.Exception();
+        }
+        VoiceStorageRing.deleteValue(key);
+    }
+
+    protected function writeValue(key as Number, value as Storage.ValueType) as Void {
+        if (refuseBgMeta && key == VoiceProto.K_BG_META) {
+            throw new Lang.Exception();
+        }
+        if (refuseSlabs && key >= 0) {
+            if (allowSlabs == 0) {
+                throw new Lang.Exception();
+            }
+            allowSlabs--;
+        }
+        VoiceStorageRing.writeValue(key, value);
+    }
+}
+
+(:debug)
+function testPutSlab(seq as Number, segId as Number) as Void {
+    var slab = new [VoiceProto.HDR_SIZE + 32]b;
+    for (var i = 0; i < 32; i++) {
+        slab[VoiceProto.HDR_SIZE + i] = (seq * 31 + i) & 0xFF;
+    }
+    VoiceProto.writeHeaderInPlace(slab, VoiceProto.FLAG_SEG_START, 16, segId, seq, 1795651200 + segId, 0, 0, 32,
+        VoiceProto.fastTag16(slab, VoiceProto.HDR_SIZE, 32), { :offset => 0, :endianness => Lang.ENDIAN_BIG });
+    Storage.setValue(seq % VoiceProto.RING_CAP, slab);
+}
+
+(:debug)
+function testAppendOne(ring as VoiceStorageRing, segId as Number, marker as Number) as Void {
+    var chunk = new [64]b;
+    chunk[0] = marker;
+    Test.assert(ring.appendChunk(chunk, 16, segId, 1795651900, 0, 0, true));
+    Test.assert(ring.flushSegmentTail(1000, true));
+}
+
+(:test)
+function testSlabsPastTheSavedHeadAreKept(logger as Test.Logger) as Boolean {
+    for (var behind = 1; behind <= 3; behind += 2) {
+        Storage.clearValues();
+        for (var seq = 0; seq < 5; seq++) {
+            testPutSlab(seq, 11 + seq);
+        }
+        // The slots were written; the saved head was not.
+        Test.assert(VoiceProto.writeIntArray(VoiceProto.K_FG_META, [5 - behind, -1, 1, 0, 11, 1795651211, 0]));
+        var ring = new VoiceStorageRing();
+        Test.assertEqual(ring.headSeq(), 5);
+        Test.assertEqual(ring.ackedSeq(), -1);
+        Test.assertEqual(ring.lastSegId(), 15);
+        testAppendOne(ring, 16, 99);
+        var again = new VoiceStorageRing();
+        Test.assertEqual(again.headSeq(), 6);
+        Test.assertEqual(again.pendingCount(), 6);
+        for (var k = 0; k < 5; k++) {
+            Test.assertEqual((again.readSlab(k) as ByteArray)[VoiceProto.HDR_SIZE + 1], (k * 31 + 1) & 0xFF);
+        }
+        Test.assertEqual((again.readSlab(5) as ByteArray)[VoiceProto.HDR_SIZE], 99);
+    }
+    Storage.clearValues();
+    logger.debug("Saved head 1 and 3 behind: every slab kept");
+    return true;
+}
+
+(:test)
+function testLostCursorIsRebuiltExactly(logger as Test.Logger) as Boolean {
+    var cap = VoiceProto.RING_CAP;
+    // first seq still in Storage, how many
+    var runs = [[0, 5], [130, 7], [959, 1], [959, 2], [960, 3], [700, 600], [500, 960], [0, 960]] as Array<Array<Number>>;
+    var slowest = 0;
+    for (var i = 0; i < runs.size(); i++) {
+        var from = runs[i][0];
+        var head = from + runs[i][1];
+        Storage.clearValues();
+        for (var seq = from; seq < head; seq++) {
+            testPutSlab(seq, 7);
+        }
+        for (var kind = (runs[i][1] > 100) ? 4 : 0; kind < 6; kind++) {
+            var bad = null;
+            if (kind == 0) {
+                Storage.deleteValue(VoiceProto.K_FG_META);
+            } else if (kind == 1) {
+                VoiceProto.writeIntArray(VoiceProto.K_FG_META, [head, -1]);
+            } else if (kind == 2) {
+                Storage.setValue(VoiceProto.K_FG_META, "head");
+            } else if (kind == 3) {
+                VoiceProto.writeIntArray(VoiceProto.K_FG_META, [0, -1, 0, 0, 0, 0, 1795651200]);
+            } else if (kind == 4) {
+                VoiceProto.writeIntArray(VoiceProto.K_FG_META, [2, 9, 0, 0, 0, 0, 1795651200]);
+            } else {
+                bad = VoiceProto.K_FG_META;
+            }
+            var t0 = System.getTimer();
+            var ring = new TestRing(bad);
+            var dt = System.getTimer() - t0;
+            slowest = (dt > slowest) ? dt : slowest;
+            var where = "run " + i + " kind " + kind;
+            Test.assertMessage(testFinishWalk(ring), where);
+            Test.assertEqualMessage(ring.headSeq(), head, where);
+            Test.assertEqualMessage(ring.ackedSeq(), from - 1, where);
+            Test.assertMessage(!ring.isHeld(), where);
+            Test.assertEqualMessage(ring.lastSegId(), 7, where);
+            Test.assertEqualMessage(ring.isFull(), runs[i][1] >= cap - 2, where);
+            ring.persistFgMeta(0, 7, 1795651207);
+            var saved = Storage.getValue(VoiceProto.K_FG_META) as Array;
+            if (!(saved[0] instanceof Number)) { // a Long would fail every later read
+                Test.assertMessage(false, where);
+            }
+            Test.assertEqualMessage(new VoiceStorageRing().headSeq(), head, where);
+        }
+        if (runs[i][1] < cap - 2) {
+            var next = new VoiceStorageRing();
+            testAppendOne(next, 8, 99);
+            Test.assertEqual((next.readSlab(from) as ByteArray)[VoiceProto.HDR_SIZE + 1], (from * 31 + 1) & 0xFF);
+            Test.assertEqual((next.readSlab(head - 1) as ByteArray)[VoiceProto.HDR_SIZE + 1], ((head - 1) * 31 + 1) & 0xFF);
+        }
+    }
+    // An older run from 130, then one slab of a new numbering whose cursor was never saved.
+    Storage.clearValues();
+    for (var old = 130; old < 200; old++) {
+        testPutSlab(old, 3);
+    }
+    testPutSlab(0, 4);
+    VoiceProto.writeIntArray(VoiceProto.K_FG_META, [0, -1, 0, 0, 0, 0, 1795651200]);
+    var two = new VoiceStorageRing();
+    Test.assert(testFinishWalk(two));
+    Test.assertEqual(two.headSeq(), 1); // never 200: the phone would wait for 1 through 129 for ever
+    Test.assertEqual(two.ackedSeq(), -1);
+
+    Storage.clearValues();
+    logger.debug("Rebuilt " + runs.size() + " runs from six kinds of unusable cursor, slowest " + slowest + " ms");
+    return true;
+}
+
+(:test)
+function testRestoreControls(logger as Test.Logger) as Boolean {
+    Storage.clearValues();
+    // A new install, then a second launch with nothing recorded.
+    for (var launch = 0; launch < 2; launch++) {
+        var ctrl = new VoiceController(VoiceProto.LAUNCH_OK);
+        ctrl.testStopTimer();
+        Test.assertEqual(ctrl.headSeq(), 0);
+        Test.assertEqual(ctrl.ackedSeq(), -1);
+        Test.assert(!ctrl.isStorageFull());
+        ctrl.testUseHardware(new TestCapture(), new TestTransport());
+        Test.assert(launch == 0 || ctrl.start());
+    }
+    // A delivered slab one lap back sits in the head slot and is not new.
+    Storage.clearValues();
+    testPutSlab(3, 1);
+    VoiceProto.writeIntArray(VoiceProto.K_FG_META, [963, 960, 0, 0, 1, 1795651200, 0]);
+    VoiceProto.writeIntArray(VoiceProto.K_BG_META, [961, 961, 4, 1795651200, 0]);
+    var ring = new VoiceStorageRing();
+    Test.assertEqual(ring.headSeq(), 963);
+    Test.assertEqual(ring.ackedSeq(), 961); // a background ack below the head counts
+    Storage.clearValues();
+    logger.debug("New install, idle relaunch, lapped slab and background ack controls verified");
+    return true;
+}
+
+(:test)
+function testOldBackgroundAckNeverConfirmsNewSlabs(logger as Test.Logger) as Boolean {
+    // Cursor and slabs gone, ack from the old numbering still there.
+    Storage.clearValues();
+    VoiceProto.writeIntArray(VoiceProto.K_BG_META, [3, 3, 9, 1795651200, 0]);
+    var ring = new VoiceStorageRing();
+    Test.assertEqual(ring.headSeq(), 0);
+    for (var i = 0; i < 5; i++) {
+        testAppendOne(ring, i + 1, i);
+    }
+    var fresh = new VoiceStorageRing();
+    Test.assertEqual(fresh.pendingCount(), 5);
+    Test.assert(fresh.readSlab(0) != null);
+    Test.assertEqual(new VoiceBgService().testNextToSend(5, -1), 0);
+
+    // Saved head below the old ack: nothing counts, and nothing counts later when the head passes it.
+    Storage.clearValues();
+    for (var seq = 0; seq < 4; seq++) {
+        testPutSlab(seq, 1);
+    }
+    VoiceProto.writeIntArray(VoiceProto.K_FG_META, [4, -1, 0, 0, 1, 1795651200, 0]);
+    VoiceProto.writeIntArray(VoiceProto.K_BG_META, [6, 6, 9, 1795651200, 0]);
+    Test.assertEqual(new VoiceBgService().testNextToSend(4, -1), 0);
+    var held = new VoiceStorageRing();
+    Test.assertEqual(held.pendingCount(), 4);
+    // A background wake that was already running writes it back.
+    VoiceProto.writeIntArray(VoiceProto.K_BG_META, [6, 6, 9, 1795651200, 0]);
+    held.syncBgAck();
+    held.reclaimDeliveredOnIdle(1, 1795651200);
+    Test.assertEqual(held.pendingCount(), 4);
+    for (var j = 0; j < 5; j++) {
+        testAppendOne(held, 2 + j, j);
+    }
+    Test.assertEqual((VoiceProto.readIntArray(VoiceProto.K_BG_META, 5) as Array<Number>)[1], -1);
+    held.syncBgAck();
+    Test.assertEqual(held.pendingCount(), 9);
+    Test.assertEqual(new VoiceStorageRing().pendingCount(), 9);
+    Test.assertEqual(new VoiceBgService().testNextToSend(9, -1), 0);
+
+    // While the old ack cannot be replaced, nothing is written that it could later confirm.
+    Storage.clearValues();
+    VoiceProto.writeIntArray(VoiceProto.K_BG_META, [6, 6, 9, 1795651200, 0]);
+    var stuck = new TestRing(null);
+    VoiceProto.writeIntArray(VoiceProto.K_BG_META, [6, 6, 9, 1795651200, 0]);
+    stuck.syncBgAck();
+    stuck.refuseBgMeta = true;
+    Test.assert(stuck.appendChunk(new [16]b, 16, 9, 1795651900, 0, 0, true));
+    Test.assert(!stuck.flushSegmentTail(100, true));
+    Test.assert(Storage.getValue(0) == null);
+    stuck.refuseBgMeta = false;
+    Test.assert(stuck.retryDeferred(true));
+    Test.assertEqual(new VoiceStorageRing().pendingCount(), 1);
+    Storage.clearValues();
+    logger.debug("An ack from an older numbering confirms nothing, before or after the head passes it");
+    return true;
+}
+
+(:test)
+function testBadSlotNeverSetsTheHead(logger as Test.Logger) as Boolean {
+    // [slot that throws, or holds a damaged slab]. The run is 940..1009, so slot 0 holds 960 and 50 is empty.
+    var slots = [0, 1, 20, 49, 50, 940, 959] as Array<Number>;
+    for (var i = 0; i < slots.size(); i++) {
+        for (var how = 0; how < 2; how++) {
+            Storage.clearValues();
+            for (var seq = 940; seq < 1010; seq++) {
+                testPutSlab(seq, 7);
+            }
+            var whole = Storage.getValue(slots[i]);
+            if (how == 1) {
+                var damaged = (Storage.getValue(49) as ByteArray).slice(0, 40);
+                Storage.setValue(slots[i], damaged);
+            }
+            VoiceProto.writeIntArray(VoiceProto.K_BG_META, [5, 5, 9, 1795651200, 0]);
+            var ring = new TestRing((how == 0) ? slots[i] : null);
+            var where = "slot " + slots[i] + " how " + how;
+            for (var t = 0; t < 20; t++) {
+                ring.retryDeferred(true);
+            }
+            Test.assertMessage(ring.isHeld(), where);
+            Test.assertMessage(!ring.appendChunk(new [16]b, 16, 9, 1795651900, 0, 0, true), where);
+            Test.assertMessage(Storage.getValue(VoiceProto.K_FG_META) == null, where);
+            Test.assertMessage(slots[i] == 50 || Storage.getValue(50) == null, where);
+
+            ring.badReadKey = null;
+            if (whole == null) {
+                Storage.deleteValue(slots[i]);
+            } else {
+                Storage.setValue(slots[i], whole);
+            }
+            Test.assertMessage(testFinishWalk(ring), where);
+            Test.assertEqualMessage(ring.headSeq(), 1010, where);
+            Test.assertEqualMessage(ring.ackedSeq(), 939, where);
+        }
+    }
+    Storage.clearValues();
+    logger.debug("A bad slot anywhere in the run is waited for, never guessed past");
+    return true;
+}
+
+// Reads one slot per call, like a watch whose storage is slow.
+(:debug)
+class TestSlowRing extends TestRing {
+    public function initialize() {
+        TestRing.initialize(null);
+    }
+
+    protected function walkBudget(ms as Number) as Number {
+        return 0;
+    }
+}
+
+(:test)
+function testTheMasterTickFinishesASlowRestore(logger as Test.Logger) as Boolean {
+    Storage.clearValues();
+    var ctrl = new VoiceController(VoiceProto.LAUNCH_OK);
+    ctrl.testStopTimer();
+    var tx = new TestTransport();
+    ctrl.testUseHardware(new TestCapture(), tx);
+    Storage.clearValues();
+    for (var seq = 0; seq < 5; seq++) {
+        testPutSlab(seq, 4);
+    }
+    var ring = new TestSlowRing();
+    ctrl.testUseRing(ring);
+    Test.assert(ring.isHeld());
+    Test.assert(!ctrl.isStorageFull());
+    var end = ctrl.lastEndReason();
+    Test.assert(!ctrl.start());
+    Test.assertEqual(ctrl.lastEndReason(), end); // a moment later, not a full watch
+    var ticks = 0;
+    while (ring.isHeld() && ticks < 20) {
+        ctrl.onMasterTick();
+        ticks++;
+    }
+    Test.assert(ticks > 3);
+    Test.assert(!ring.isHeld());
+    Test.assertEqual(ring.headSeq(), 5);
+    Test.assertEqual((VoiceProto.readIntArray(VoiceProto.K_FG_META, 7) as Array<Number>)[0], 5);
+    // The phone hears what is waiting, and never that the watch was full.
+    var status = tx.status as ByteArray;
+    Test.assertEqual(status[22] & 4, 0);
+    Test.assertEqual(status[21], 5);
+    Test.assert(ctrl.start());
+    Storage.clearValues();
+    logger.debug("A slow restore finishes on the master tick, in " + ticks + " ticks");
+    return true;
+}
+
+(:test)
+function testOneRestorePassIsShort(logger as Test.Logger) as Boolean {
+    // The watch ends an app at 240,000 steps in one call. The simulator does not count them in a test.
+    Storage.clearValues();
+    for (var seq = 0; seq < 300; seq++) {
+        testPutSlab(seq, 1);
+    }
+    var ring = new VoiceStorageRing();
+    Test.assert(ring.isHeld());
+    Test.assertEqual(ring.headSeq(), 0);
+    Test.assert(testFinishWalk(ring));
+    Test.assertEqual(ring.headSeq(), 300);
+    Test.assertEqual(ring.pendingCount(), 300);
+    Storage.clearValues();
+    logger.debug("A long restore is split into passes");
+    return true;
+}
+
+(:test)
+function testOldAckBetweenTheSavedAndRealHeadConfirmsNothing(logger as Test.Logger) as Boolean {
+    // The background saw head 4. Slabs 4 to 6 reached Storage without the cursor.
+    for (var ack = 3; ack <= 6; ack++) {
+        Storage.clearValues();
+        for (var seq = 0; seq < 7; seq++) {
+            testPutSlab(seq, 1);
+        }
+        VoiceProto.writeIntArray(VoiceProto.K_FG_META, [4, -1, 0, 0, 1, 1795651201, 0]);
+        VoiceProto.writeIntArray(VoiceProto.K_BG_META, [ack, ack, 9, 1795651200, 0]);
+        var ring = new TestSlowRing();
+        while (ring.isHeld()) {
+            ring.syncBgAck(); // a background change during the walk
+            ring.retryDeferred(false);
+        }
+        var where = "ack " + ack;
+        Test.assertEqualMessage(ring.headSeq(), 7, where);
+        Test.assertEqualMessage(ring.pendingCount(), (ack == 3) ? 3 : 7, where);
+        ring.reclaimDeliveredOnIdle(1, 1795651201);
+        Test.assertMessage(Storage.getValue(0) != null, where);
+        ring.persistFgMeta(0, 1, 1795651201);
+        Test.assertEqualMessage(new VoiceStorageRing().pendingCount(), (ack == 3) ? 3 : 7, where);
+    }
+    // The same ack, unreadable at first beside a good cursor. It must not count once it reads again.
+    Storage.clearValues();
+    for (var k = 0; k < 7; k++) {
+        testPutSlab(k, 1);
+    }
+    VoiceProto.writeIntArray(VoiceProto.K_FG_META, [4, -1, 0, 0, 1, 1795651201, 0]);
+    VoiceProto.writeIntArray(VoiceProto.K_BG_META, [6, 6, 9, 1795651200, 0]);
+    var late = new TestRing(VoiceProto.K_BG_META);
+    late.badReadKey = null;
+    late.syncBgAck();
+    Test.assertEqual(late.headSeq(), 7);
+    Test.assertEqual(late.pendingCount(), 7);
+    late.reclaimDeliveredOnIdle(1, 1795651201);
+    Test.assert(Storage.getValue(0) != null);
+
+    // A background ack is saved with the cursor, so a kill while an empty ring is cleared leaves no gap.
+    Storage.clearValues();
+    var kept = new VoiceStorageRing();
+    for (var n = 0; n < 3; n++) {
+        testPutSlab(n, 1);
+    }
+    VoiceProto.writeIntArray(VoiceProto.K_FG_META, [3, -1, 0, 0, 1, 1795651201, 0]);
+    VoiceProto.writeIntArray(VoiceProto.K_BG_META, [2, 2, 9, 1795651200, 0]);
+    kept = new VoiceStorageRing();
+    kept.reclaimDeliveredOnIdle(1, 1795651201);
+    Test.assert(Storage.getValue(0) == null);
+    Storage.deleteValue(VoiceProto.K_BG_META); // the kill: the cursor was written, the ack was not
+    Test.assertEqual(new VoiceStorageRing().pendingCount(), 0);
+
+    // The same ack arriving with an old wake's payload.
+    Storage.clearValues();
+    for (var j = 0; j < 7; j++) {
+        testPutSlab(j, 1);
+    }
+    VoiceProto.writeIntArray(VoiceProto.K_FG_META, [4, -1, 0, 0, 1, 1795651201, 0]);
+    var ctrl = new VoiceController(VoiceProto.LAUNCH_OK);
+    ctrl.testStopTimer();
+    ctrl.testUseHardware(new TestCapture(), new TestTransport());
+    ctrl.onBackgroundData({ "a" => 6, "s" => 0, "m" => 0, "w" => 9 });
+    Test.assertEqual(ctrl.headSeq(), 7);
+    Test.assertEqual(ctrl.ackedSeq(), -1);
+
+    // An ack nobody can read or replace is removed, so the watch does not wait on it.
+    VoiceProto.writeIntArray(VoiceProto.K_FG_META, [4, -1, 0, 0, 1, 1795651201, 0]);
+    VoiceProto.writeIntArray(VoiceProto.K_BG_META, [6, 6, 9, 1795651200, 0]);
+    Storage.deleteValue(VoiceProto.K_FG_META);
+    var bad = new TestRing(VoiceProto.K_BG_META);
+    Test.assert(testFinishWalk(bad));
+    Test.assertEqual(bad.pendingCount(), 7);
+    Test.assert(Storage.getValue(VoiceProto.K_BG_META) == null);
+    Storage.clearValues();
+    logger.debug("Only an ack below the saved head counts");
+    return true;
+}
+
+(:test)
+function testUnreadableSlotHoldsEverything(logger as Test.Logger) as Boolean {
+    Storage.clearValues();
+    var ctrl = new VoiceController(VoiceProto.LAUNCH_OK);
+    ctrl.testStopTimer();
+    var mic = new TestCapture();
+    ctrl.testUseHardware(mic, new TestTransport());
+    for (var seq = 0; seq < 3; seq++) {
+        testPutSlab(seq, 4);
+    }
+    var cursor = [2, -1, 0, 0, 4, 1795651204, 1795651200] as Array<Number>;
+    VoiceProto.writeIntArray(VoiceProto.K_FG_META, cursor);
+    var ring = new TestRing(2); // is slot 2 a new slab or not?
+    ctrl.testUseRing(ring);
+    Test.assert(ring.isHeld());
+    Test.assert(ctrl.isStorageFull());
+
+    VoiceProto.writeIntArray(VoiceProto.K_BG_META, [0, 0, 9, 1795651200, 0]);
+    Test.assert(ring.onAckConfirmed(1)); // everything known is confirmed, and still nothing may be cleared
+    Test.assertEqual(ring.pendingCount(), 0);
+    for (var t = 0; t < 250; t++) {
+        ctrl.onMasterTick();
+    }
+    Test.assert(!ctrl.start());
+    Test.assert(!ring.appendChunk(new [16]b, 16, 9, 1795651900, 0, 0, true));
+    ctrl.shutdown();
+    var now = VoiceProto.readIntArray(VoiceProto.K_FG_META, 7) as Array<Number>;
+    for (var f = 0; f < 7; f++) {
+        Test.assertEqual(now[f], cursor[f]);
+    }
+    for (var k = 0; k < 3; k++) {
+        Test.assertEqual((Storage.getValue(k) as ByteArray)[VoiceProto.HDR_SIZE + 1], (k * 31 + 1) & 0xFF);
+    }
+    Test.assert(Storage.getValue(3) == null);
+    Test.assertEqual((VoiceProto.readIntArray(VoiceProto.K_BG_META, 5) as Array<Number>)[0], 0);
+
+    ring.badReadKey = null;
+    Test.assert(ctrl.start());
+    Test.assert(!ring.isHeld());
+    Test.assertEqual(ring.headSeq(), 3);
+    Test.assertEqual(ring.ackedSeq(), 1); // what was confirmed meanwhile still is
+    Test.assertEqual(mic.segId(), 5);
+    Storage.clearValues();
+    logger.debug("Unreadable slot: nothing written or cleared until it reads again");
+    return true;
+}
+
+// Ogg Opus, 20 ms mono silence packets with Opus code 3 padding, one per audio page.
+(:debug)
+function testSilentOgg(n as Number, lastExtra as Number, serial as Number) as ByteArray {
+    var head = [79,112,117,115,72,101,97,100,1,1,56,1,128,62,0,0,0,0,0]b;
+    var tags = [79,112,117,115,84,97,103,115,4,0,0,0,116,101,115,116,0,0,0,0]b;
+    var stream = testBuildSyntheticOggPage(2, 0l, serial, 0, head);
+    stream.addAll(testBuildSyntheticOggPage(0, 0l, serial, 1, tags));
+    for (var i = 1; i <= n; i++) {
+        var extra = (i == n) ? lastExtra : 0;
+        var silence = new [706 + extra]b;
+        silence[0] = 251;
+        silence[1] = 65;
+        silence[2] = 255;
+        silence[3] = 255;
+        silence[4] = 191 + extra;
+        silence[5] = 255;
+        silence[6] = 254;
+        stream.addAll(testBuildSyntheticOggPage((i == n) ? 4 : 0, i.toLong()*960l, serial, i + 1, silence));
+    }
+    return stream;
+}
+
+(:debug)
+function testExpectClip(ring as VoiceStorageRing, segId as Number, bytes as ByteArray) as Number {
+    var clip = testReassembleSegFromRing(ring, segId);
+    Test.assertEqual(clip["start"] as Boolean, true);
+    Test.assertEqual(clip["end"] as Boolean, true);
+    Test.assert((clip["bytes"] as ByteArray).equals(bytes));
+    return clip["count"] as Number;
+}
+
+(:test)
+function testStopClosesTheClipAtEverySize(logger as Test.Logger) as Boolean {
+    for (var extra = 0; extra <= 2; extra++) {
+        Storage.clearValues();
+        var ring = new VoiceStorageRing();
+        var e = new VoiceCaptureEngine();
+        e.testEnterRunning(42, 0);
+        var bytes = testSilentOgg(11, extra, 101);
+        Test.assertEqual(bytes.size(), 8191 + extra);
+        for (var i = 0; i < 6144; i += 2048) {
+            e.testCallbacks().onData(bytes.slice(i, i + 2048));
+            e.tick(ring);
+        }
+        e.stopSession(VoiceProto.END_USER_STOP);
+        e.testCallbacks().onData(bytes.slice(6144, bytes.size())); // 2047, 2048, 2049
+        e.testCallbacks().onComplete();
+        Test.assert(e.tick(ring));
+        Test.assert(!e.isRecording());
+        Test.assert(!ring.hasStagedAudio());
+        Test.assertEqual(testExpectClip(new VoiceStorageRing(), 42, bytes), 1);
+        Test.assertEqual(testVerifyStandaloneOgg(bytes, 13, true, 960l), 13);
+    }
+    Storage.clearValues();
+    logger.debug("Stop at 8191, 8192 and 8193 bytes: one closing slab each");
+    return true;
+}
+
+(:test)
+function testEndingAClipKeepsItsBacklog(logger as Test.Logger) as Boolean {
+    // 0 stop, 1 stop that times out, 2 the app closes, 3 the OS takes the microphone
+    for (var how = 0; how < 4; how++) {
+        Storage.clearValues();
+        var ctrl = new VoiceController(VoiceProto.LAUNCH_OK);
+        ctrl.testStopTimer();
+        var e = new TestCapture();
+        ctrl.testUseHardware(e, new TestTransport());
+        var ring = new VoiceStorageRing();
+        ctrl.testUseRing(ring);
+        Test.assert(ctrl.start());
+        var segId = e.segId();
+        var bytes = testSilentOgg((how == 3) ? 7 : 23, 0, 201);
+        e.testCallbacks().onData(bytes.slice(0, 47));
+        e.testCallbacks().onData(bytes.slice(47, 95));
+        for (var i = 95; i < bytes.size(); i += 736) {
+            e.testCallbacks().onData(bytes.slice(i, i + 736)); // 25 callbacks, or 9
+        }
+        if (how == 0) {
+            ctrl.stop();
+            e.testCallbacks().onComplete();
+        } else if (how == 1) {
+            ctrl.stop();
+            e.testCallbacks().completeFlag = false;
+            e.testBackdateState(3001);
+        } else if (how == 2) {
+            ctrl.shutdown();
+        } else {
+            e.testCallbacks().onError(Capture.CAPTURE_ERR_BACKGROUNDED);
+        }
+        // Eight callbacks a tick.
+        for (var t = 0; t < 4 && (how == 3 ? !e.isInterrupted() : e.isRecording()); t++) {
+            ctrl.onMasterTick();
+        }
+        Test.assertEqual(e.isInterrupted(), how == 3);
+        Test.assertEqual(e.isRecording(), how == 3);
+        testExpectClip(new VoiceStorageRing(), segId, bytes);
+
+        // A late chunk belongs to no clip.
+        var dropped = e.droppedChunks();
+        e.testCallbacks().onData(bytes.slice(0, 47));
+        e.tick(ring);
+        Test.assertEqual(e.droppedChunks(), dropped + 1);
+        Test.assertEqual(e.isInterrupted(), how == 3);
+        Test.assert(!ring.hasStagedAudio());
+
+        e.testEnterRunning(segId + 1, 0);
+        var next = testSilentOgg(1, 0, 202);
+        e.testCallbacks().onData(next);
+        e.stopSession(VoiceProto.END_USER_STOP);
+        e.testCallbacks().onComplete();
+        Test.assert(e.tick(ring));
+        testExpectClip(new VoiceStorageRing(), segId + 1, next);
+    }
+    Storage.clearValues();
+    logger.debug("Stop, stop timeout, app close and interruption keep every callback in its own clip");
+    return true;
+}
+
+(:test)
+function testRotationKeepsQueuedCallbacks(logger as Test.Logger) as Boolean {
+    Storage.clearValues();
+    var ring = new VoiceStorageRing();
+    var e = new VoiceCaptureEngine();
+    e.testEnterRunning(5, 0);
+    var bytes = testSilentOgg(23, 0, 301);
+    var sent = 0;
+    for (var i = 0; i < bytes.size(); i += 700) {
+        var end = (i + 700 < bytes.size()) ? (i + 700) : bytes.size();
+        e.testCallbacks().onData(bytes.slice(i, end));
+        sent++;
+    }
+    e.testBackdateTimers(VoiceProto.SEG_DURATION_MS, 0);
+    for (var t = 0; t < 4; t++) {
+        e.tick(ring);
+    }
+    Test.assertEqual(e.segId(), 6);
+    e.stopSession(VoiceProto.END_USER_STOP);
+    e.testCallbacks().onComplete();
+    Test.assert(e.tick(ring));
+    Test.assertEqual(e.droppedChunks(), 0);
+    var fresh = new VoiceStorageRing();
+    var one = testReassembleSegFromRing(fresh, 5);
+    var two = testReassembleSegFromRing(fresh, 6);
+    Test.assertEqual(one["end"] as Boolean, true);
+    Test.assertEqual(two["end"] as Boolean, true);
+    // Two header pages each, and all 23 audio pages between them.
+    var pages = testVerifyStandaloneOgg(one["bytes"] as ByteArray, 3, true, 960l);
+    pages += testVerifyStandaloneOgg(two["bytes"] as ByteArray, 3, true, 960l);
+    Test.assertEqual(pages, 27);
+    Storage.clearValues();
+    logger.debug("Rotation with " + sent + " callbacks queued loses none");
+    return true;
+}
+
+(:test)
+function testALongQueueNeverClosesInOneCall(logger as Test.Logger) as Boolean {
+    // 0 stop, 1 the app closes. The clip is past a rotation, where a page costs most.
+    for (var how = 0; how < 2; how++) {
+        Storage.clearValues();
+        var ring = new VoiceStorageRing();
+        var e = new VoiceCaptureEngine();
+        e.testEnterRunning(5, 0);
+        var bytes = testSilentOgg(33, 0, 401);
+        var at = 95 + 2 * 736;
+        e.testCallbacks().onData(bytes.slice(0, 95 + 736));
+        e.tick(ring);
+        e.testBackdateTimers(VoiceProto.SEG_DURATION_MS, 0);
+        e.testCallbacks().onData(bytes.slice(95 + 736, at));
+        e.tick(ring);
+        Test.assertEqual(e.segId(), 6);
+        while (at < bytes.size()) {
+            e.testCallbacks().onData(bytes.slice(at, at + 736));
+            at += 736;
+        }
+        if (how == 0) {
+            e.stopSession(VoiceProto.END_USER_STOP);
+            e.testCallbacks().onComplete();
+            for (var t = 0; t < 3; t++) {
+                Test.assert(!e.tick(ring));
+                Test.assert(e.isRecording());
+            }
+            Test.assert(e.tick(ring));
+        } else {
+            e.closeNow(ring);
+        }
+        Test.assert(!e.isRecording());
+        Test.assertEqual(e.droppedChunks(), (how == 0) ? 0 : 17);
+        var clip = testReassembleSegFromRing(new VoiceStorageRing(), 6);
+        Test.assertEqual(clip["end"] as Boolean, true);
+        var pages = testVerifyStandaloneOgg(clip["bytes"] as ByteArray, 3, how == 0, 960l);
+        Test.assertEqual(pages, (how == 0) ? 33 : 16);
+    }
+    Storage.clearValues();
+    logger.debug("A stop drains over several ticks, and closing the app stores what fits in one call");
+    return true;
+}
+
+(:test)
+function testClipClosesInTheKeptSlots(logger as Test.Logger) as Boolean {
+    var open = VoiceProto.RING_CAP - 2;
+    // 0 stop once full, 1 a five-minute rotation that needs both slots
+    for (var how = 0; how < 2; how++) {
+        Storage.clearValues();
+        for (var seq = 0; seq < open - 1; seq++) {
+            testPutSlab(seq, 1);
+        }
+        VoiceProto.writeIntArray(VoiceProto.K_FG_META, [open - 1, -1, 0, 0, 1, 1795651201, 0]);
+        var ring = new VoiceStorageRing();
+        Test.assert(!ring.isFull());
+        for (var i = 0; i < 2; i++) {
+            Test.assert(ring.appendChunk(new [8192]b, 16, 2, 1795651900, 0, i * 2000, i == 0));
+        }
+        Test.assertEqual(ring.pendingCount(), open);
+        Test.assert(ring.isFull());
+        Test.assert(!ring.appendChunk(new [8192]b, 16, 2, 1795651900, 0, 4000, false));
+        if (how == 0) {
+            Test.assert(ring.flushSegmentTail(4000, true));
+            Test.assertEqual(ring.headSeq(), open + 1);
+        } else {
+            Test.assert(ring.appendFinalSegmentChunk(new [600]b, 16, 2, 1795651900, 0, 4000, false, 4000, false));
+            Test.assertEqual(ring.headSeq(), open + 2);
+            Test.assert(!ring.appendChunk(new [16]b, 16, 3, 1795652200, 0, 0, true));
+            Test.assert(!ring.hasStagedAudio());
+        }
+        var fresh = new VoiceStorageRing();
+        Test.assert(fresh.isFull());
+        var clip = testReassembleSegFromRing(fresh, 2);
+        Test.assertEqual(clip["start"] as Boolean, true);
+        Test.assertEqual(clip["end"] as Boolean, true);
+        Test.assertEqual((clip["bytes"] as ByteArray).size(), (how == 0) ? 16384 : 16984);
+        for (var k = 0; k < open - 1; k += 119) {
+            Test.assertEqual((fresh.readSlab(k) as ByteArray)[VoiceProto.HDR_SIZE + 1], (k * 31 + 1) & 0xFF);
+        }
+    }
+    Storage.clearValues();
+    logger.debug("A full ring still closes its clip and changes no earlier slab");
+    return true;
+}
+
+(:test)
+function testRefusedClosingSlabIsKeptAndRetried(logger as Test.Logger) as Boolean {
+    // 0 nothing waiting, 1 slabs waiting and one confirmed meanwhile
+    for (var how = 0; how < 2; how++) {
+        Storage.clearValues();
+        var ctrl = new VoiceController(VoiceProto.LAUNCH_OK);
+        ctrl.testStopTimer();
+        var e = new TestCapture();
+        ctrl.testUseHardware(e, new TestTransport());
+        var ring = new TestRing(null);
+        ctrl.testUseRing(ring);
+        if (how == 1) {
+            testAppendOne(ring, 1, 1);
+            testAppendOne(ring, 2, 2);
+        }
+        ring.persistFgMeta(0, 2, 1795651900);
+        Test.assert(ctrl.start());
+        var bytes = testSilentOgg(3, 0, 401);
+        e.testCallbacks().onData(bytes);
+        ctrl.onMasterTick();
+        ring.refuseSlabs = true;
+        ctrl.stop();
+        e.testCallbacks().onComplete();
+        ctrl.onMasterTick();
+        Test.assert(!ctrl.isRecording());
+        Test.assert(ring.owesClosing());
+        Test.assertEqual(e.segsCompleted(), 0);
+        if (how == 1) {
+            Test.assert(ring.onAckConfirmed(0));
+        }
+        Test.assert(!ctrl.start()); // still refused: the owed clip comes first
+        Test.assert(!ring.appendChunk(new [16]b, 16, 9, 1795651999, 0, 0, true));
+        ring.refuseSlabs = false;
+        if (how == 0) { // nobody presses anything
+            ctrl.onMasterTick();
+            Test.assert(ring.owesClosing()); // not yet: one try every 5 s
+            ring.testBackdateRetry(5000);
+            ctrl.onMasterTick();
+            Test.assert(!ring.owesClosing());
+            Test.assertEqual((VoiceProto.readIntArray(VoiceProto.K_FG_META, 7) as Array<Number>)[2], 0);
+        }
+        Test.assert(ctrl.start());
+        Test.assert(!ring.owesClosing());
+        testExpectClip(ring, 3, bytes);
+        Test.assertEqual(e.segId(), 4);
+    }
+    Storage.clearValues();
+    logger.debug("A refused closing slab is kept and stored under its own clip");
+    return true;
+}
+
+// The microphone is still delivering after a stop, until the test calls onComplete().
+(:debug)
+class TestSlowStop extends VoiceCaptureEngine {
+    public function initialize() {
+        VoiceCaptureEngine.initialize();
+    }
+
+    public function stopSession(reason as Number) as Void {
+        var first = (getState() == VoiceCaptureEngine.CAP_RUNNING);
+        VoiceCaptureEngine.stopSession(reason);
+        if (first) {
+            testCallbacks().completeFlag = false;
+        }
+    }
+}
+
+(:test)
+function testNothingJoinsAClipAfterARefusedChunk(logger as Test.Logger) as Boolean {
+    Storage.clearValues();
+    var ring = new TestRing(null);
+    testAppendOne(ring, 1, 1);
+    var e = new TestSlowStop();
+    e.testEnterRunning(2, 0);
+    var bytes = testSilentOgg(23, 0, 701);
+    var pos = 0;
+    ring.refuseSlabs = true;
+    while (e.droppedChunks() == 0 && pos + 736 < bytes.size()) {
+        e.testCallbacks().onData(bytes.slice(pos, pos + 736));
+        pos += 736;
+        e.tick(ring);
+    }
+    Test.assertEqual(e.droppedChunks(), 1);
+    Test.assertEqual(e.stopEndReason(), VoiceProto.END_STORAGE_FULL);
+
+    // Room again before the microphone has stopped: later chunks would leave a hole.
+    ring.refuseSlabs = false;
+    Test.assert(ring.onAckConfirmed(0));
+    Test.assert(!ring.isFull());
+    while (pos < bytes.size()) {
+        var end = (pos + 736 < bytes.size()) ? (pos + 736) : bytes.size();
+        e.testCallbacks().onData(bytes.slice(pos, end));
+        pos = end;
+    }
+    e.testCallbacks().onComplete();
+    Test.assert(e.tick(ring));
+    var clip = testReassembleSegFromRing(new VoiceStorageRing(), 2);
+    var kept = clip["bytes"] as ByteArray;
+    Test.assertEqual(clip["end"] as Boolean, true);
+    Test.assert(kept.size() >= VoiceProto.SLAB_TARGET_BYTES && kept.size() < pos);
+    Test.assert(kept.equals(bytes.slice(0, kept.size())));
+    Test.assert(e.droppedChunks() > 1);
+    Storage.clearValues();
+    logger.debug("A clip that lost a chunk ends there, with no hole");
+    return true;
+}
+
+(:test)
+function testRotationOwesItsLastChunkToo(logger as Test.Logger) as Boolean {
+    for (var allowed = 0; allowed < 2; allowed++) { // the prefix is refused, then only the closing slab
+        Storage.clearValues();
+        var ring = new TestRing(null);
+        var bytes = testSilentOgg(12, 0, 501);
+        var cut = 8400; // four chunks, a full stage
+        for (var i = 0; i < cut; i += 2100) {
+            var end = (i + 2100 < cut) ? (i + 2100) : cut;
+            Test.assert(ring.appendChunk(bytes.slice(i, end), 16, 3, 1795651200, 0, i, i == 0));
+        }
+        Test.assertEqual(ring.headSeq(), 0);
+        ring.refuseSlabs = true;
+        ring.allowSlabs = allowed;
+        Test.assert(!ring.appendFinalSegmentChunk(bytes.slice(cut, bytes.size()), 16, 3, 1795651200, 0, 2000, false, 2000, false));
+        Test.assert(ring.owesClosing());
+        Test.assert(!ring.appendChunk(new [16]b, 16, 4, 1795651500, 0, 0, true)); // the next clip waits its turn
+        Test.assert(!ring.retryDeferred(true));
+        Test.assertEqual(ring.resetCount(), 1 - allowed); // cleared once at most, not on every retry
+        ring.refuseSlabs = false;
+        Test.assert(ring.retryDeferred(true));
+        Test.assertEqual(testExpectClip(new VoiceStorageRing(), 3, bytes), 2);
+    }
+    Storage.clearValues();
+    logger.debug("A refused rotation keeps the prefix, the last chunk and the closing flag");
+    return true;
+}
+
+(:test)
+function testClosingTheAppAfterStopStoresTheClip(logger as Test.Logger) as Boolean {
+    // 0 stop pressed, then the app closes at once; 1 the closing slab was refused until the app closes
+    for (var how = 0; how < 2; how++) {
+        Storage.clearValues();
+        var ctrl = new VoiceController(VoiceProto.LAUNCH_OK);
+        ctrl.testStopTimer();
+        var e = new TestCapture();
+        ctrl.testUseHardware(e, new TestTransport());
+        var ring = new TestRing(null);
+        ctrl.testUseRing(ring);
+        Test.assert(ctrl.start());
+        var bytes = testSilentOgg(3, 0, 601);
+        e.testCallbacks().onData(bytes);
+        ctrl.stop();
+        if (how == 1) {
+            ring.refuseSlabs = true;
+            e.testCallbacks().onComplete();
+            ctrl.onMasterTick();
+            Test.assert(ring.owesClosing());
+            ring.refuseSlabs = false;
+        }
+        ctrl.shutdown();
+        testExpectClip(new VoiceStorageRing(), e.segId(), bytes);
+        Test.assertEqual((VoiceProto.readIntArray(VoiceProto.K_FG_META, 7) as Array<Number>)[2], 0);
+    }
+    Storage.clearValues();
+    logger.debug("Closing the app right after stop keeps the clip");
+    return true;
+}
+
+(:test)
+function testEmptyLastChunkStillClosesTheClip(logger as Test.Logger) as Boolean {
+    Storage.clearValues();
+    var ring = new VoiceStorageRing();
+    for (var i = 0; i < 4; i++) {
+        Test.assert(ring.appendChunk(new [2048]b, 16, 3, 1795651200, 0, i * 500, i == 0));
+    }
+    Test.assert(ring.appendFinalSegmentChunk(new [0]b, 16, 3, 1795651200, 0, 2000, false, 2000, false));
+    testExpectClip(new VoiceStorageRing(), 3, new [8192]b);
+    Storage.clearValues();
+    logger.debug("An empty last chunk leaves the closing slab its audio");
+    return true;
 }

@@ -55,16 +55,10 @@ class VoiceController {
         // Detect unclean previous exit (crash, watch reboot, OS eviction, palm cover, firmware update).
         // Record END_UNEXPECTED and reset fgActive=0 without ever auto-restarting audio capture.
         var fg = VoiceProto.readIntArray(VoiceProto.K_FG_META, 7);
-        var lastSegId = 0;
-        var lastSegEpoch = 0;
-        if (fg != null) {
-            lastSegId = fg[4];
-            lastSegEpoch = fg[5];
-            if (fg[2] == 1) {
-                _lastEndReason = VoiceProto.END_UNEXPECTED;
-                _lastEndEpoch = (fg[6] > 0) ? fg[6] : Time.now().value();
-                persistSessionMeta();
-            }
+        if (fg != null && fg[2] == 1) {
+            _lastEndReason = VoiceProto.END_UNEXPECTED;
+            _lastEndEpoch = (fg[6] > 0) ? fg[6] : Time.now().value();
+            persistSessionMeta();
         }
         if (_ring.ackedSeq() >= 0 && _phoneEverAcked == 0) {
             _phoneEverAcked = 1;
@@ -74,7 +68,7 @@ class VoiceController {
         _tx.resetCursor(_ring.ackedSeq());
         _highPower = isDisplayHighPower();
         configureForegroundBindings();
-        _ring.persistFgMeta(0, lastSegId, lastSegEpoch);
+        _ring.persistFgMeta(0, _ring.lastSegId(), _ring.lastSegEpoch());
         syncFaceState();
         queueLocalStatusFrame();
         _timer.start(method(:onMasterTick), 250, true);
@@ -262,10 +256,29 @@ class VoiceController {
         requestUiRefresh();
     }
 
+    // The ring finished a restore or a closing slab it had to put off.
+    private function retryDeferred(force as Boolean) as Void {
+        var wasHeld = _ring.isHeld();
+        if (_ring.retryDeferred(force)) {
+            if (wasHeld) {
+                queueLocalStatusFrame(); // the launch frame did not know what is waiting
+            }
+            if (_capture.isRecording()) {
+                _ring.persistFgMeta(1, _capture.segId(), _capture.segEpoch());
+            } else {
+                _ring.persistFgMeta(0, _ring.lastSegId(), _ring.lastSegEpoch());
+            }
+        }
+    }
+
     private function startRecording() as Boolean {
+        retryDeferred(true);
         _ring.syncBgAck();
         _ring.reclaimDeliveredOnIdle(_capture.segId(), _capture.segEpoch());
-        if (_ring.isFull()) {
+        if (_ring.isHeld() && !_ring.isFull()) {
+            return false; // still finding its place, for a moment; the next press starts
+        }
+        if (_ring.isFull() || _ring.owesClosing()) {
             recordEndReason(VoiceProto.END_STORAGE_FULL);
             syncFaceState();
             requestUiRefresh();
@@ -282,11 +295,7 @@ class VoiceController {
         _batStartPct = System.getSystemStats().battery.toNumber();
 
         // Monotonic segment id persisted across restarts/crashes (never reuse a crashed segId)
-        var nextSeg = 1;
-        var fg = VoiceProto.readIntArray(VoiceProto.K_FG_META, 7);
-        if (fg != null && fg[4] >= 0) {
-            nextSeg = fg[4] + 1;
-        }
+        var nextSeg = _ring.lastSegId() + 1;
 
         configureForegroundBindings();
 
@@ -452,12 +461,10 @@ class VoiceController {
         if (data instanceof Dictionary) {
             var d = data as Dictionary;
             var rawA = d["a"];
-            if (rawA instanceof Number && (rawA as Number) >= 0) {
-                _ring.onAckConfirmed(rawA as Number);
-                if (_phoneEverAcked == 0) {
-                    _phoneEverAcked = 1;
-                    sessionDirty = true;
-                }
+            // The wake saved this ack before it ended, and syncBgAck() has just read and checked it.
+            if (rawA instanceof Number && (rawA as Number) >= 0 && _phoneEverAcked == 0) {
+                _phoneEverAcked = 1;
+                sessionDirty = true;
             }
             var rawT = d["t"];
             if (rawT instanceof Number) {
@@ -521,6 +528,7 @@ class VoiceController {
             }
             finalizeStoppedSession(endR);
         }
+        retryDeferred(false);
         syncFaceState();
 
         // Strictly off-callback compaction: only on the 250ms master timer when BLE transport is idle and ring is empty
@@ -611,15 +619,10 @@ class VoiceController {
     public function shutdown() as Void {
         _timer.stop();
         var wasRec = _capture.isRecording();
-        var segMs = _capture.segElapsedMs();
-        _capture.forceStopImmediate();
-        _capture.tick(_ring);
-        if (wasRec) {
-            var reportMs = _capture.honestSegDurationMs(segMs);
-            _ring.flushSegmentTail(_capture.rateKhz(), _capture.segId(), _capture.segEpoch(), _capture.tzOffsetMin(), reportMs, true);
-            if (_lastEndReason == VoiceProto.END_NONE) {
-                recordEndReason(VoiceProto.END_USER_STOP);
-            }
+        _capture.closeNow(_ring);
+        retryDeferred(true); // last chance for a closing slab Storage refused
+        if (wasRec && _lastEndReason == VoiceProto.END_NONE) {
+            recordEndReason(VoiceProto.END_USER_STOP);
         }
         if (_sessionMetaDirty) {
             persistSessionMeta();
@@ -644,6 +647,12 @@ class VoiceController {
     public function testUseHardware(capture as VoiceCaptureEngine, tx as VoiceTransport) as Void {
         _capture = capture;
         _tx = tx;
+    }
+
+    (:debug)
+    public function testUseRing(ring as VoiceStorageRing) as Void {
+        _ring = ring;
+        _tx.resetCursor(ring.ackedSeq());
     }
 
     (:debug)

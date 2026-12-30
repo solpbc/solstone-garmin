@@ -278,22 +278,26 @@ module VoiceProto {
     // Lock-free SPSC metadata helpers (defensive try/catch for post-reboot Storage resilience)
     function readIntArray(key as Number, expectedLen as Number) as Array<Number>? {
         try {
-            var raw = Storage.getValue(key);
-            if (raw instanceof Array) {
-                var arr = raw as Array;
-                if (arr.size() >= expectedLen) {
-                    var out = new Array<Number>[expectedLen];
-                    for (var i = 0; i < expectedLen; i++) {
-                        if (arr[i] instanceof Number) {
-                            out[i] = arr[i] as Number;
-                        } else {
-                            return null;
-                        }
-                    }
-                    return out;
-                }
-            }
+            return asIntArray(Storage.getValue(key), expectedLen);
         } catch (_) {}
+        return null;
+    }
+
+    function asIntArray(raw as Object?, expectedLen as Number) as Array<Number>? {
+        if (raw instanceof Array) {
+            var arr = raw as Array;
+            if (arr.size() >= expectedLen) {
+                var out = new Array<Number>[expectedLen];
+                for (var i = 0; i < expectedLen; i++) {
+                    if (arr[i] instanceof Number) {
+                        out[i] = arr[i] as Number;
+                    } else {
+                        return null;
+                    }
+                }
+                return out;
+            }
+        }
         return null;
     }
 

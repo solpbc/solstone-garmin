@@ -109,14 +109,7 @@ class VoiceBgService extends System.ServiceDelegate {
         _fgAckedSeq = fg[1];
         var fgAlive = VoiceBgService.isFgHeartbeatAlive(fg[2], fg[6], _wakeEpoch);
 
-        var bg = VoiceProto.readIntArray(VoiceProto.K_BG_META, 5);
-        if (bg != null) {
-            _bgAckedSeq = bg[0];
-            _lastSentSeq = bg[1];
-            _wakeCount = bg[2];
-            _prevWakeEpoch = bg[3];
-            _lastErr = bg[4];
-        }
+        loadBgMeta();
         _wakeCount++;
 
         var ackChanged = false;
@@ -136,7 +129,7 @@ class VoiceBgService extends System.ServiceDelegate {
             return;
         }
 
-        var confirmedAck = (_fgAckedSeq > _bgAckedSeq) ? _fgAckedSeq : _bgAckedSeq;
+        var confirmedAck = confirmedSeq();
 
         if (fromDoorbell && parsedAck < 0 && _lastSentSeq > confirmedAck && _lastSentSeq < _headSeq && (_wakeEpoch - _prevWakeEpoch) <= 30) {
             _cursor = _lastSentSeq + 1;
@@ -178,6 +171,24 @@ class VoiceBgService extends System.ServiceDelegate {
 
         _endingSlice = false;
         driveLoop();
+    }
+
+    // Call once _headSeq is known.
+    private function loadBgMeta() as Void {
+        var bg = VoiceProto.readIntArray(VoiceProto.K_BG_META, 5);
+        if (bg != null) {
+            // At or above the head, a saved ack belongs to an older numbering and confirms nothing here.
+            var current = bg[0] < _headSeq;
+            _bgAckedSeq = current ? bg[0] : -1;
+            _lastSentSeq = (current && bg[1] < _headSeq) ? bg[1] : -1;
+            _wakeCount = bg[2];
+            _prevWakeEpoch = bg[3];
+            _lastErr = bg[4];
+        }
+    }
+
+    private function confirmedSeq() as Number {
+        return (_fgAckedSeq > _bgAckedSeq) ? _fgAckedSeq : _bgAckedSeq;
     }
 
     private function driveLoop() as Void {
@@ -296,17 +307,18 @@ class VoiceBgService extends System.ServiceDelegate {
     }
 
     (:debug)
+    public function testNextToSend(headSeq as Number, fgAckedSeq as Number) as Number {
+        _headSeq = headSeq;
+        _fgAckedSeq = fgAckedSeq;
+        loadBgMeta();
+        return confirmedSeq() + 1;
+    }
+
+    (:debug)
     public function testPersistDoorbellAck(parsedAck as Number, headSeq as Number) as Boolean {
         _headSeq = headSeq;
         _wakeEpoch = Time.now().value();
-        var bg = VoiceProto.readIntArray(VoiceProto.K_BG_META, 5);
-        if (bg != null) {
-            _bgAckedSeq = bg[0];
-            _lastSentSeq = bg[1];
-            _wakeCount = bg[2];
-            _prevWakeEpoch = bg[3];
-            _lastErr = bg[4];
-        }
+        loadBgMeta();
         _wakeCount++;
         if (parsedAck > _bgAckedSeq && parsedAck < _headSeq) {
             _bgAckedSeq = parsedAck;

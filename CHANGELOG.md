@@ -14,6 +14,9 @@ all notable changes to `solstone-garmin` are documented in this file.
 
 ### Fixed
 
+- if the watch app closed at the wrong moment, or couldn't read its place in the audio waiting for your phone, a new session could overwrite clips your phone didn't have yet. the watch now finds its place again from the clips themselves, and won't start a new session until it can.
+- when a session stopped, was interrupted, or ended because you closed the app, the last moment of sound could be lost or end up at the start of the next clip. sound already on your watch now stays with the clip it belongs to.
+- stopping a session could leave its last clip unfinished on your phone until you started another one. the last clip now finishes when you stop.
 - on the details screen, long labels and values such as `under a minute` and `couldn't check` could clip at the screen edges, and long headings on round watches could clip near the top; rows now stack onto two lines and headings wrap to fit.
 - on round watches, longer recovery notes on the details screen could drop their last words; the full note now fits on the round watch sizes tested in Garmin's simulator.
 - the `open on your phone` button no longer appears when the app is opened in a way Garmin closes after about 2 minutes, when the microphone is unavailable, or while your phone is disconnected in Garmin Connect.
