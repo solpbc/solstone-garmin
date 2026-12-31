@@ -44,6 +44,7 @@ class VoiceStorageRing {
 
     private var _headSeq as Number = 0;        // Next monotonic slab seq to write (FG sole writer)
     private var _ackedSeq as Number = -1;      // Highest slab the phone has confirmed, in either process (K_FG_META[1])
+    private var _savedAckedSeq as Number = -1; // Highest ackedSeq durably persisted in K_FG_META[1]
     private var _lastSegId as Number = 0;
     private var _lastSegEpoch as Number = 0;
     private var _bgAckStale as Boolean = false; // K_BG_META[0] belongs to an older numbering; reset before the next commit
@@ -100,12 +101,14 @@ class VoiceStorageRing {
             // The slot is written before the cursor, so a kill between the two leaves slabs past the saved head.
             _headSeq = fg[0];
             _ackedSeq = fg[1];
+            _savedAckedSeq = fg[1];
             _lastSegId = fg[4];
             _lastSegEpoch = fg[5];
             _walkFrom = _headSeq;
             _walkNext = _headSeq;
             _walk = WALK_NEWEST;
         } else {
+            _savedAckedSeq = -1;
             _walkRebuild = true;
             _walk = WALK_FIRST;
         }
@@ -335,9 +338,9 @@ class VoiceStorageRing {
     public function writeCount() as Number { return _writeCount; }
     public function resetCount() as Number { return _resetCount; }
 
-    public function persistFgMeta(fgActive as Number, segId as Number, segEpoch as Number) as Void {
+    public function persistFgMeta(fgActive as Number, segId as Number, segEpoch as Number) as Boolean {
         if (isHeld()) {
-            return;
+            return false;
         }
         _lastSegId = segId;
         _lastSegEpoch = segEpoch;
@@ -352,7 +355,10 @@ class VoiceStorageRing {
         ] as Array<Number>;
         try {
             writeValue(VoiceProto.K_FG_META, meta as Storage.ValueType);
+            _savedAckedSeq = _ackedSeq;
+            return true;
         } catch (_) {}
+        return false;
     }
 
     // Write tiny FG-only glance/complication key K_FACE (-4) ONLY when one of the 4 fields transitions
@@ -489,6 +495,15 @@ class VoiceStorageRing {
             return false;
         }
 
+        // Before overwriting a ring slot from a previous lap, durably persist _ackedSeq in K_FG_META
+        // so a crash cannot recover _headSeq past RING_CAP ahead of stale K_FG_META[1].
+        if (_headSeq - (_savedAckedSeq + 1) >= VoiceProto.RING_CAP) {
+            if (!persistFgMeta(1, _stageSegId, _stageSegEpoch)) {
+                _storageFull = true;
+                return false;
+            }
+        }
+
         // Single-buffer slab assembly: reserve 28B SLV3 header, append chunks, compute fastTag16, stamp header
         var slab = new [VoiceProto.HDR_SIZE]b;
         var n = _chunks.size();
@@ -500,8 +515,9 @@ class VoiceStorageRing {
             return true;
         }
 
+        var isSegStart = _stageSegStart;
         var flags = extraFlags;
-        if (_stageSegStart) {
+        if (isSegStart) {
             flags = flags | VoiceProto.FLAG_SEG_START;
         }
         var tag16 = VoiceProto.fastTag16(slab, VoiceProto.HDR_SIZE, plen);
@@ -542,7 +558,11 @@ class VoiceStorageRing {
         _headSeq++;
         _slabsSinceReset++;
         _storageFull = isAtOpenCap();
-        persistFgMeta(1, _stageSegId, _stageSegEpoch);
+        // Batch K_FG_META writes to cut steady-state flash overwrites ~44%:
+        // restoreFromStorage() walks WALK_NEWEST from K_FG_META[0], and wraparound is guarded above.
+        if (extraFlags != 0 || isSegStart || (_headSeq % VoiceProto.BURST_SLABS) == 0 || _writeCount == 1) {
+            persistFgMeta(1, _stageSegId, _stageSegEpoch);
+        }
         return true;
     }
 
@@ -609,6 +629,7 @@ class VoiceStorageRing {
         var sessMeta = VoiceProto.readIntArray(VoiceProto.K_SESSION_META, 7);
         try {
             Storage.clearValues();
+            _savedAckedSeq = -1;
             if (glow != null) {
                 glow.onCleared();
             }

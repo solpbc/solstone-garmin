@@ -70,7 +70,24 @@ class VoiceView extends WatchUi.View {
     private var _details as Boolean = false;
     private var _dim as Boolean = false;
     private var _pressedDim as Boolean = false;
-    private var _drawn as String?; // what the screen shows, or null when it must be drawn again
+    private var _hasDrawn as Boolean = false;
+    private var _dDetails as Boolean = false;
+    private var _dMin as Number = -1;
+    private var _dPhase as Number = -1;
+    private var _dReason as Number = -1;
+    private var _dLastEnd as Number = -1;
+    private var _dInter as Boolean = false;
+    private var _dLock as Boolean = false;
+    private var _dLink as Boolean = false;
+    private var _dLinked as Boolean = false;
+    private var _dLat as Number = VoiceProto.TZ_UNSET;
+    private var _dLon as Number = VoiceProto.TZ_UNSET;
+    private var _dGlowEnded as Boolean = false;
+    private var _dGlowHeld as Boolean = false;
+    private var _dQuiet as Boolean = false;
+    private var _dElap as Number = -1;
+    private var _dHeld as Number = -1;
+    private var _dPhone as Number = -1;
     private var _pairDay as Number = -1;
     private var _pair as Array<Float> = [390.0f, 1170.0f];
 
@@ -89,31 +106,80 @@ class VoiceView extends WatchUi.View {
     }
 
     public function onShow() as Void {
-        _drawn = null;
+        _hasDrawn = false;
     }
 
-    // Everything on the screen that can change, as one string. The sun moves once a minute.
-    private function look(f as FaceFacts, minute as Float, point as Array<Number>?) as String {
-        var s = minute.toNumber() + "," + f.phase + "," + f.reason + "," + f.touchLocked + "," + f.phoneConnected
-            + "," + (f.phoneAgoSec == -1);
-        if (point != null) {
-            s += "," + point[0] + "," + point[1];
-        }
-        if (_details) {
-            s += "," + Face.elapsedText(f.elapsedSec) + "," + f.heldText() + "," + f.phoneText() + "," + f.quietPhone() + "," + f.glowEnded;
-        }
-        return s;
+    private function elapsedBucket(sec as Number) as Number {
+        var s = (sec < 0) ? 0 : sec;
+        return (s < 60) ? s : (60 + s / 60);
     }
 
-    // True when a redraw would change the screen. A dimmed screen always counts: the watch can dim
-    // before it tells the app, and the full face must not stay up.
+    private function heldBucket(heldSec as Number) as Number {
+        if (heldSec < 0) {
+            return -1;
+        }
+        if (heldSec == 0) {
+            return 0;
+        }
+        var m = (heldSec + 30) / 60;
+        return (m < 1) ? 1 : (m + 1);
+    }
+
+    private function phoneBucket(agoSec as Number) as Number {
+        if (agoSec < 0) {
+            return agoSec;
+        }
+        if (agoSec < 120) {
+            return 0;
+        }
+        if (agoSec < 3600) {
+            return 1 + (agoSec / 60);
+        }
+        return 100 + (agoSec / 3600);
+    }
+
+    // True when a redraw would change the screen. Zero heap allocations on steady-state 1 Hz checks.
+    // A dimmed screen always counts: the watch can dim before it tells the app, and the full face must not stay up.
     public function isStale() as Boolean {
-        var drawn = _drawn;
-        if (drawn == null || style() == SunArc.STYLE_DIM) {
+        if (!_hasDrawn || style() == SunArc.STYLE_DIM) {
             return true;
         }
-        var snap = _ctrl.getSnapshot();
-        return !drawn.equals(look(FaceSource.facts(snap), SunArc.nowMinute(), FaceSource.sunPoint(snap)));
+        if (_dDetails != _details) {
+            return true;
+        }
+        var min = SunArc.nowMinute().toNumber();
+        var phase = _ctrl.currentPhase();
+        var reason = _ctrl.currentReason();
+        var lastEnd = _ctrl.effectiveLastEnd();
+        var inter = _ctrl.isInterrupted();
+        var engaged = phase != VoiceProto.PHASE_READY;
+        var lock = _ctrl.isTouchLocked() && engaged;
+        var link = _ctrl.cachedPhoneConnected();
+        var linked = _ctrl.isPhoneLinked();
+        var lat = _ctrl.tzLatRaw();
+        var lon = _ctrl.tzLonRaw();
+        if (min != _dMin || phase != _dPhase || reason != _dReason || lastEnd != _dLastEnd ||
+            inter != _dInter || lock != _dLock || link != _dLink || linked != _dLinked ||
+            lat != _dLat || lon != _dLon) {
+            return true;
+        }
+        if (!_details) {
+            return false;
+        }
+        var now = Time.now().value();
+        var startEp = _ctrl.sessionStartEpoch();
+        var elap = (startEp > 0 && now >= startEp) ? (now - startEp) : 0;
+        var heldSec = (_ctrl.pendingCount() * 9050) / 3700;
+        var glowHeld = _ctrl.isGlowHeld();
+        var glowEnded = _ctrl.isGlowEnded();
+        var agoSec = -1;
+        if (linked) {
+            var ackEp = _ctrl.lastPhoneAckEpoch();
+            agoSec = (ackEp > 0 && now >= ackEp) ? (now - ackEp) : -2;
+        }
+        var quiet = (heldSec > 0 || glowHeld) && agoSec > 1800;
+        return glowEnded != _dGlowEnded || glowHeld != _dGlowHeld || quiet != _dQuiet ||
+            elapsedBucket(elap) != _dElap || heldBucket(heldSec) != _dHeld || phoneBucket(agoSec) != _dPhone;
     }
 
     // During a session the details are a quick look: they close when the screen dims.
@@ -138,7 +204,7 @@ class VoiceView extends WatchUi.View {
         return wake;
     }
 
-    private function style() as SunArc.Style {
+    protected function style() as SunArc.Style {
         if (!(System has :getDisplayMode)) {
             return SunArc.STYLE_OUTLINE;
         }
@@ -158,7 +224,7 @@ class VoiceView extends WatchUi.View {
     }
 
     public function onUpdate(dc as Graphics.Dc) as Void {
-        _drawn = null;
+        _hasDrawn = false;
         if (System has :getDisplayMode && System.getDisplayMode() == System.DISPLAY_MODE_OFF) {
             return;
         }
@@ -176,7 +242,24 @@ class VoiceView extends WatchUi.View {
         } else {
             FaceDraw.first(dc, f);
         }
-        _drawn = look(f, minute, FaceSource.sunPoint(snap));
+        _dDetails = _details;
+        _dMin = minute.toNumber();
+        _dPhase = snap.phase;
+        _dReason = snap.reason;
+        _dLastEnd = snap.lastEnd;
+        _dInter = snap.interrupted;
+        _dLock = f.touchLocked;
+        _dLink = snap.phoneLink;
+        _dLinked = snap.phoneLinked;
+        _dLat = (snap.tzLat100 != null) ? (snap.tzLat100 as Number) : VoiceProto.TZ_UNSET;
+        _dLon = (snap.tzLon100 != null) ? (snap.tzLon100 as Number) : VoiceProto.TZ_UNSET;
+        _dGlowEnded = f.glowEnded;
+        _dGlowHeld = f.glowHeld;
+        _dQuiet = f.quietPhone();
+        _dElap = elapsedBucket(f.elapsedSec);
+        _dHeld = heldBucket(f.heldSec);
+        _dPhone = phoneBucket(f.phoneAgoSec);
+        _hasDrawn = true;
     }
 }
 

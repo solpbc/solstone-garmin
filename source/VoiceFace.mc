@@ -55,8 +55,35 @@ module Face {
     const OFF_INK = 0x7A7269;
     const LOCKED_INK = 0xC4BEB7;
 
+    var _devCached as Boolean = false;
+    var _isRectCache as Boolean = false;
+    var _screenWCache as Number = 0;
+    var _screenHCache as Number = 0;
+    var _strCache as Dictionary<ResourceId, String>?;
+
+    function ensureDevice() as Void {
+        if (!_devCached) {
+            var ds = System.getDeviceSettings();
+            _isRectCache = ds.screenShape == System.SCREEN_SHAPE_RECTANGLE;
+            _screenWCache = ds.screenWidth;
+            _screenHCache = ds.screenHeight;
+            _devCached = true;
+        }
+    }
+
     function isRect() as Boolean {
-        return System.getDeviceSettings().screenShape == System.SCREEN_SHAPE_RECTANGLE;
+        ensureDevice();
+        return _isRectCache;
+    }
+
+    function screenWidth() as Number {
+        ensureDevice();
+        return _screenWCache;
+    }
+
+    function screenHeight() as Number {
+        ensureDevice();
+        return _screenHCache;
     }
 
     // A MIP screen has 64 colours, where the warm underlay lands on dark red: panels go black with a grey edge.
@@ -69,7 +96,17 @@ module Face {
     }
 
     function str(id as ResourceId) as String {
-        return WatchUi.loadResource(id) as String;
+        var cache = _strCache;
+        if (cache == null) {
+            cache = {} as Dictionary<ResourceId, String>;
+            _strCache = cache;
+        }
+        var s = cache[id];
+        if (s == null) {
+            s = WatchUi.loadResource(id) as String;
+            cache[id] = s;
+        }
+        return s;
     }
 
     function fmt(id as ResourceId, value as String) as String {
@@ -305,29 +342,30 @@ module FaceDraw {
         var sy = lineStep(lh);
         var words = [] as Array<String>;
         var chars = text.toCharArray();
-        var cur = "";
-        for (var i = 0; i < chars.size(); i++) {
+        var n = chars.size();
+        var start = -1;
+        for (var i = 0; i < n; i++) {
             var c = chars[i];
             if (c == ' ' || c == '\n') {
-                if (cur.length() > 0) {
-                    words.add(cur);
+                if (start >= 0) {
+                    words.add(text.substring(start, i) as String);
+                    start = -1;
                 }
                 if (c == '\n') {
                     words.add("\n");
                 }
-                cur = "";
-            } else {
-                cur += c.toString();
+            } else if (start < 0) {
+                start = i;
             }
         }
-        if (cur.length() > 0) {
-            words.add(cur);
+        if (start >= 0) {
+            words.add(text.substring(start, n) as String);
         }
         var line = "";
         var k = 0;
+        var maxW = widthAt(dc, y, lh, margin);
         while (k <= words.size()) {
             var word = k < words.size() ? words[k] : null;
-            var maxW = widthAt(dc, y, lh, margin);
             var newline = word != null && word.equals("\n");
             var trial = (word == null || newline) ? line : (line.length() == 0 ? word : line + " " + word);
             if (word != null && !newline && (line.length() == 0 || textWidth(dc, trial, font) <= maxW)) {
@@ -341,6 +379,7 @@ module FaceDraw {
             if (line.length() > 0) {
                 out.add(line);
                 y += sy;
+                maxW = widthAt(dc, y, lh, margin);
             }
             line = "";
             if (word == null) {
@@ -433,8 +472,7 @@ module FaceDraw {
 
     // A tap counts from the pill's left edge to the edge of the glass.
     function hitsPill(isTop as Boolean, x as Number, y as Number) as Boolean {
-        var ds = System.getDeviceSettings();
-        var k = keycap(ds.screenWidth, ds.screenHeight, isTop);
+        var k = keycap(Face.screenWidth(), Face.screenHeight(), isTop);
         return x >= k[0] && y >= k[1] && y <= k[1] + k[3];
     }
 
@@ -550,7 +588,7 @@ module FaceDraw {
 
     // The foot of the page holds nothing else, so the whole strip counts.
     function hitsLink(y as Number) as Boolean {
-        return y >= linkTop(System.getDeviceSettings().screenHeight);
+        return y >= linkTop(Face.screenHeight());
     }
 
     function linkButton(dc as Graphics.Dc) as Void {

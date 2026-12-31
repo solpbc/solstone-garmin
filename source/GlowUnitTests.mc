@@ -1850,3 +1850,105 @@ function testGlowWakesTheBackgroundWhenTheAppCloses(logger as Test.Logger) as Bo
     Background.deleteTemporalEvent();
     return true;
 }
+
+(:debug)
+class CountingGlowBg extends GlowBg {
+    public var reads as Number = 0;
+    public var tailReads as Number = 0;
+    public var watchKey as Number = -1;
+
+    public function initialize() { GlowBg.initialize(); }
+
+    protected function readSlot(key as Number) as Object? {
+        reads++;
+        if (key == watchKey) {
+            tailReads++;
+        }
+        return GlowBg.readSlot(key);
+    }
+}
+
+(:test)
+function testGlowBgReadReductionAndCorruptTail(logger as Test.Logger) as Boolean {
+    // 1. 1-part burst: onStanding(done=1 on note 0) -> hasAny() -> prepare() reads note 1's _tail slot ONCE!
+    Storage.clearValues();
+    var store = new TestGlowStore(null);
+    store.slab = 8192;
+    for (var r = 0; r < 20 && !store.isReady(); r++) { store.tick(true); }
+    store.beginWindow(store.newId(), 1795651200123l, 60);
+    store.addNote(100, glowBytes("{\"text\":\"a\"}"));
+    store.addNote(200, glowBytes("{\"text\":\"b\"}"));
+    store.addNote(300, glowBytes("{\"text\":\"c\"}"));
+    store.endWindow(300);
+    var id0 = store.items()[0].id();
+    var tail1Key = GlowProto.key(store.items()[1].base);
+
+    var bg1 = new CountingGlowBg();
+    bg1.watchKey = tail1Key;
+    bg1.onStanding({ "g" => [[id0, 1, 1]], "v" => 1 });
+    Test.assert(bg1.hasAny());
+    Test.assert(bg1.prepare());
+    Test.assertEqual(bg1.tailReads, 1); // zero duplicate read of surviving _tail across onStanding -> hasAny -> prepare!
+    var sent1 = 0;
+    while (bg1.hasNext()) {
+        Test.assert(bg1.message(!bg1.hasMore()) != null);
+        bg1.onSent();
+        sent1++;
+    }
+    Test.assertEqual(sent1, 3); // note b, note c, end record
+
+    // Calling prepare() a second time after the 1-part burst (before _tail advances) MUST still
+    // measure note b from cached _tailHdr (reading part/parts/length from _tailHdr, not 0/0/0)
+    // without re-reading _tail from Storage!
+    var readsAfterFirst = bg1.tailReads;
+    Test.assert(bg1.prepare());
+    Test.assertEqual(bg1.tailReads, readsAfterFirst);
+    var sent1Again = 0;
+    while (bg1.hasNext()) {
+        Test.assert(bg1.message(!bg1.hasMore()) != null);
+        bg1.onSent();
+        sent1Again++;
+    }
+    Test.assertEqual(sent1Again, 3);
+
+    // 2. 22-part clip: onStanding(partial next=8, done=0) -> hasAny() -> prepare() reads _tail slot ONCE!
+    Storage.clearValues();
+    var store2 = new TestGlowStore(null);
+    store2.slab = 8192;
+    for (var r2 = 0; r2 < 20 && !store2.isReady(); r2++) { store2.tick(true); }
+    store2.beginWindow(store2.newId(), 1795651200123l, 60);
+    store2.beginClip(0, false, false);
+    var c2k = new [2048]b;
+    for (var s = 0; s < 22; s++) {
+        for (var k = 0; k < 4; k++) { store2.append(c2k, (s * 4 + k + 1) * 500); }
+    }
+    store2.closeClip(50000);
+    store2.endWindow(50000);
+    var clipId = store2.items()[0].id();
+    var clipTailKey = GlowProto.key(store2.items()[0].base);
+
+    var bg2 = new CountingGlowBg();
+    bg2.watchKey = clipTailKey;
+    bg2.onStanding({ "g" => [[clipId, 8, 0]], "v" => 1 });
+    Test.assert(bg2.hasAny());
+    Test.assert(bg2.prepare());
+    Test.assertEqual(bg2.tailReads, 1); // _tail read once, not 3 times!
+    var m8 = bg2.message(false);
+    Test.assert(m8 != null);
+    Test.assertEqual(GlowProto.u16(m8 as ByteArray, 66), 8);
+
+    // 3. Negative twin: stray closing slab (part > 0, parts != 0) at _tail -> hasAny()==true, prepare()==false!
+    var tailSeq = store2.items()[0].base;
+    var closingSeq = store2.items()[0].to - 1;
+    var stray = Storage.getValue(GlowProto.key(closingSeq)) as ByteArray;
+    Test.assert(GlowProto.u16(stray, 66) > 0 && GlowProto.u16(stray, 68) != 0);
+    stray[7] = GlowProto.lap(tailSeq);
+    Storage.setValue(GlowProto.key(tailSeq), stray);
+    var bgBad = new CountingGlowBg();
+    Test.assert(bgBad.hasAny());
+    Test.assert(!bgBad.prepare()); // MUST reject stray part > 0 slab, never emit parts=1!
+
+    Storage.clearValues();
+    logger.debug("GlowBg read reduction & stray part>0 negative twin verified");
+    return true;
+}

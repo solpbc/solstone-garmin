@@ -21,10 +21,13 @@ class GlowBg {
     private var _silent as Boolean = false; // glow went and nothing came of it
     private var _dirty as Boolean = false;
 
-    // The item at the tail, once it is looked at.
+    // The item at the tail, once it is looked at (header-only cache, never holds 9 KB payload in 64 KB BG VM).
     private var _end as Number = 0;        // one past its last slab
     private var _parts as Number = 0;
     private var _length as Number = 0;
+    private var _tailSeq as Number = -1;
+    private var _tailHdr as ByteArray?;
+    private var _measuredSeq as Number = -1;
 
     private var _at as Number = 0;         // the slab to send next
     private var _until as Number = 0;      // one past the last
@@ -54,9 +57,20 @@ class GlowBg {
         return _open != 0 && VoiceBgService.isFgHeartbeatAlive(1, _open, epoch);
     }
 
+    // A test can count reads or inject errors.
+    protected function readSlot(key as Number) as Object? {
+        return Storage.getValue(key);
+    }
+
+    private function clearTailCache() as Void {
+        _tailSeq = -1;
+        _tailHdr = null;
+        _measuredSeq = -1;
+    }
+
     private function read(seq as Number) as ByteArray? {
         try {
-            var v = Storage.getValue(GlowProto.key(seq));
+            var v = readSlot(GlowProto.key(seq));
             if (v instanceof ByteArray && GlowProto.isWhole(v as ByteArray) && ((v as ByteArray)[7] & 0xFF) == GlowProto.lap(seq)) {
                 return v as ByteArray;
             }
@@ -64,31 +78,64 @@ class GlowBg {
         return null;
     }
 
-    // Finds the end of the item that starts here. False when it isn't one to send: nothing is there, it was
-    // never closed, or a slab of it can't be used. That is left for the next time the app opens.
-    private function measure(seq as Number) as Boolean {
-        var slab = read(seq);
-        if (slab == null || GlowProto.u16(slab, 66) != 0) {
+    // Finds the end of the item that starts here from an already-extracted 82B header (zero 9 KB live retention).
+    private function measureFromHdr(seq as Number, window as ByteArray, part0 as Number, parts0 as Number, len0 as Number) as Boolean {
+        if (part0 != 0) {
+            _measuredSeq = -1;
             return false;
         }
-        var window = slab.slice(0, GlowProto.HDR_SIZE) as ByteArray;
+        if (parts0 != 0) {
+            _parts = 1;
+            _length = len0;
+            _end = seq + 1;
+            _measuredSeq = seq;
+            return true;
+        }
         var place = GlowProto.place(window);
-        for (var part = 0; part < GlowProto.SLOTS; part++) {
-            if (part > 0) {
-                slab = read(seq + part);
-            }
+        for (var part = 1; part < GlowProto.SLOTS; part++) {
+            var slab = read(seq + part);
             if (slab == null || GlowProto.place(slab) != place || GlowProto.u16(slab, 66) != part || !GlowProto.sameWindow(slab, window)) {
+                _measuredSeq = -1;
                 return false;
             }
             if (GlowProto.u16(slab, 68) != 0) {
                 _parts = part + 1;
                 _length = GlowProto.u32(slab, 74);
                 _end = seq + _parts;
+                _measuredSeq = seq;
                 return true;
             }
             slab = null; // a slab is 9 KB, and there is room for few
         }
+        _measuredSeq = -1;
         return false;
+    }
+
+    // Finds the end of the item that starts here. False when it isn't one to send: nothing is there, it was
+    // never closed, or a slab of it can't be used. That is left for the next time the app opens.
+    private function measure(seq as Number) as Boolean {
+        if (seq == _measuredSeq) {
+            return true;
+        }
+        if (seq == _tailSeq && _tailHdr != null) {
+            var h = _tailHdr as ByteArray;
+            return measureFromHdr(seq, h, GlowProto.u16(h, 66), GlowProto.u16(h, 68), GlowProto.u32(h, 74));
+        }
+        var slab = read(seq);
+        if (slab == null) {
+            _measuredSeq = -1;
+            return false;
+        }
+        var part0 = GlowProto.u16(slab, 66);
+        var parts0 = GlowProto.u16(slab, 68);
+        var len0 = GlowProto.u32(slab, 74);
+        var hdr = (part0 == 0) ? (slab.slice(0, GlowProto.HDR_SIZE) as ByteArray) : null;
+        slab = null;
+        if (hdr == null) {
+            _measuredSeq = -1;
+            return false;
+        }
+        return measureFromHdr(seq, hdr, part0, parts0, len0);
     }
 
     // The phone's answer. Moves the tail over what it has.
@@ -103,10 +150,29 @@ class GlowBg {
             progress = false;
             var slab = read(_tail);
             if (slab == null) {
+                clearTailCache();
                 return;
             }
             var id = GlowProto.idOf(GlowProto.idPrefix(slab), slab, GlowProto.place(slab));
-            slab = null;
+            var part0 = GlowProto.u16(slab, 66);
+            var parts0 = GlowProto.u16(slab, 68);
+            var len0 = GlowProto.u32(slab, 74);
+            var hdr = (part0 == 0) ? (slab.slice(0, GlowProto.HDR_SIZE) as ByteArray) : null;
+            slab = null; // drop 9 KB payload before scanning any remaining parts
+            if (hdr != null) {
+                _tailSeq = _tail;
+                _tailHdr = hdr;
+                if (parts0 != 0) {
+                    _parts = 1;
+                    _length = len0;
+                    _end = _tail + 1;
+                    _measuredSeq = _tail;
+                } else {
+                    _measuredSeq = -1;
+                }
+            } else {
+                clearTailCache();
+            }
             for (var i = 0; i < entries.size(); i++) {
                 var e = entries[i];
                 if (!(e instanceof Array) || (e as Array).size() < 3 || !((e as Array)[0] instanceof String) ||
@@ -115,11 +181,12 @@ class GlowBg {
                 }
                 var next = (e as Array)[1] as Number;
                 if ((e as Array)[2] instanceof Number && (e as Array)[2] as Number == 1) {
-                    if (measure(_tail)) {
+                    if (hdr != null && measureFromHdr(_tail, hdr, part0, parts0, len0)) {
                         _tail = _end;
                         _next = 0;
                         _silent = false;
                         _dirty = true;
+                        clearTailCache();
                         progress = true;
                     }
                 } else if (next != _next) {
@@ -133,7 +200,38 @@ class GlowBg {
     }
 
     // Something is in the slot at the tail, whether it can be sent from here or not.
-    public function hasAny() as Boolean { return _used && read(_tail) != null; }
+    public function hasAny() as Boolean {
+        if (!_used) {
+            return false;
+        }
+        if (_tailSeq == _tail) {
+            return true;
+        }
+        var slab = read(_tail);
+        if (slab == null) {
+            clearTailCache();
+            return false;
+        }
+        var part0 = GlowProto.u16(slab, 66);
+        var parts0 = GlowProto.u16(slab, 68);
+        var len0 = GlowProto.u32(slab, 74);
+        if (part0 == 0) {
+            _tailSeq = _tail;
+            _tailHdr = slab.slice(0, GlowProto.HDR_SIZE) as ByteArray;
+            if (parts0 != 0) {
+                _parts = 1;
+                _length = len0;
+                _end = _tail + 1;
+                _measuredSeq = _tail;
+            } else {
+                _measuredSeq = -1;
+            }
+        } else {
+            clearTailCache();
+        }
+        slab = null;
+        return true;
+    }
 
     // A wake that sent glow and got nothing leaves the next ones to the recordings, except on the clock. An
     // answer is what starts the next wake at once, and without one the recordings would wait too.
@@ -156,6 +254,7 @@ class GlowBg {
             _until++;
         }
         _parts = 1;
+        _measuredSeq = -1;
         return true;
     }
 

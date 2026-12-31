@@ -172,7 +172,18 @@ module SunArc {
     }
 
     // The arc a sun travels on a w×h screen: [ox, oy, arcRadius, startAngle, sweep, sunRadius].
+    var _sceneW as Number = -1;
+    var _sceneH as Number = -1;
+    var _sceneCache as Array<Float>?;
+    var _beamsR as Float = -1.0f;
+    var _beamsRel as Array<Array<Float>>?;
+    var _polyBuf as Array<[Numeric, Numeric]>?;
+
     function scene(w as Number, h as Number) as Array<Float> {
+        var cached = _sceneCache;
+        if (cached != null && w == _sceneW && h == _sceneH) {
+            return cached;
+        }
         var mn = (w < h ? w : h).toFloat();
         var radius = PHI * mn / 2;
         var d = radius / Math.sqrt(2).toFloat();
@@ -191,7 +202,11 @@ module SunArc {
         while (delta < -Math.PI) {
             delta += 2 * Math.PI;
         }
-        return [ox, oy, arc, a, delta.toFloat(), radius];
+        var sc = [ox, oy, arc, a, delta.toFloat(), radius] as Array<Float>;
+        _sceneW = w;
+        _sceneH = h;
+        _sceneCache = sc;
+        return sc;
     }
 
     function pointAt(sc as Array<Float>, t as Float) as Array<Float> {
@@ -212,19 +227,17 @@ module SunArc {
         return [(x * side).toFloat(), y.toFloat()];
     }
 
-    // The mark: ten beams on a base circle around a ring, tip radius r.
-    function beamPoints(cx as Float, cy as Float, r as Float, k as Number) as Array<[Numeric, Numeric]> {
+    // Precompute the 10 beams' 12 relative (dx, dy) offsets once per sun radius (zero per-draw trig or alloc).
+    function cachedBeams(r as Float) as Array<Array<Float>> {
+        var cached = _beamsRel;
+        if (cached != null && r == _beamsR) {
+            return cached;
+        }
         var s = r / 13.5f;
         var base = 8.5f + 1 / PHI;
         var half = Math.toRadians(16.5f);
         var bx = base * Math.sin(half);
         var by = -base * Math.cos(half);
-        var pts = [] as Array<[Numeric, Numeric]>;
-        var rot = Math.toRadians(36.0f * k);
-        var cr = Math.cos(rot);
-        var sr = Math.sin(rot);
-        // tip -> right base along the mark's inward-bowed edge (one quadratic, its control point
-        // the mark's own), base arc, left base -> tip
         var raw = [] as Array<Array<Float>>;
         raw.add([0.0f, -13.5f]);
         for (var i = 1; i <= 4; i++) {
@@ -237,22 +250,58 @@ module SunArc {
         for (var i2 = 4; i2 >= 1; i2--) {
             raw.add(bowAt(i2 / 4.0f, bx, by, -1.0f));
         }
-        for (var p = 0; p < raw.size(); p++) {
-            var x = raw[p][0] * s;
-            var y = raw[p][1] * s;
-            pts.add([(cx + x * cr - y * sr).toNumber(), (cy + x * sr + y * cr).toNumber()]);
+        var beams = new Array<Array<Float>>[10];
+        var n = raw.size();
+        for (var k = 0; k < 10; k++) {
+            var rot = Math.toRadians(36.0f * k);
+            var cr = Math.cos(rot);
+            var sr = Math.sin(rot);
+            var rel = new Array<Float>[n * 2];
+            for (var p = 0; p < n; p++) {
+                var x = raw[p][0] * s;
+                var y = raw[p][1] * s;
+                rel[p * 2] = (x * cr - y * sr).toFloat();
+                rel[p * 2 + 1] = (x * sr + y * cr).toFloat();
+            }
+            beams[k] = rel;
+        }
+        var buf = new Array<[Numeric, Numeric]>[n];
+        for (var m = 0; m < n; m++) {
+            buf[m] = [0, 0] as [Numeric, Numeric];
+        }
+        _beamsR = r;
+        _beamsRel = beams;
+        _polyBuf = buf;
+        return beams;
+    }
+
+    // The mark: ten beams on a base circle around a ring, tip radius r.
+    function beamPoints(cx as Float, cy as Float, r as Float, k as Number) as Array<[Numeric, Numeric]> {
+        var rel = cachedBeams(r)[k];
+        var n = rel.size() / 2;
+        var pts = new Array<[Numeric, Numeric]>[n];
+        for (var p = 0; p < n; p++) {
+            pts[p] = [(cx + rel[p * 2]).toNumber(), (cy + rel[p * 2 + 1]).toNumber()] as [Numeric, Numeric];
         }
         return pts;
     }
 
     function drawSun(dc as Graphics.Dc, cx as Float, cy as Float, r as Float, beam as Number, ring as Number, outline as Boolean) as Void {
+        var beams = cachedBeams(r);
+        var pts = _polyBuf as Array<[Numeric, Numeric]>;
+        var n = pts.size();
+        dc.setColor(beam, Graphics.COLOR_TRANSPARENT);
         for (var k = 0; k < 10; k++) {
-            var pts = beamPoints(cx, cy, r, k);
-            dc.setColor(beam, Graphics.COLOR_TRANSPARENT);
+            var rel = beams[k];
+            for (var p = 0; p < n; p++) {
+                var pt = pts[p];
+                pt[0] = (cx + rel[p * 2]).toNumber();
+                pt[1] = (cy + rel[p * 2 + 1]).toNumber();
+            }
             if (outline) {
-                for (var i = 0; i < pts.size(); i++) {
+                for (var i = 0; i < n; i++) {
                     var a = pts[i];
-                    var b = pts[(i + 1) % pts.size()];
+                    var b = pts[(i + 1) % n];
                     dc.drawLine(a[0], a[1], b[0], b[1]);
                 }
             } else {
@@ -285,6 +334,8 @@ module SunArc {
         var elapsed = wrap(f[6] - dusk, 1440.0f);
         var u = elapsed <= span ? elapsed / span : (f[0] < 0 ? 0.0f : 1.0f);
         var angle = sc[4] * (u - 0.5f);
+        var ca = Math.cos(angle);
+        var sa = Math.sin(angle);
         var centre = pointAt(sc, 0.5f);
         var k = (w < h ? w : h) / 227.0f;
         var levels = [0, 1, 0, 0, 1, 0, 0, 1, 0, 1];
@@ -292,8 +343,8 @@ module SunArc {
             var q = Math.toRadians(-90.0f + 36 * i);
             var px = centre[0] + sc[5] / PHI * Math.cos(q);
             var py = centre[1] + sc[5] / PHI * Math.sin(q);
-            var rx = sc[0] + (px - sc[0]) * Math.cos(angle) - (py - sc[1]) * Math.sin(angle);
-            var ry = sc[1] + (px - sc[0]) * Math.sin(angle) + (py - sc[1]) * Math.cos(angle);
+            var rx = sc[0] + (px - sc[0]) * ca - (py - sc[1]) * sa;
+            var ry = sc[1] + (px - sc[0]) * sa + (py - sc[1]) * ca;
             if (rx < -3 || ry < -3 || rx > w + 3 || ry > h + 3) {
                 continue;
             }

@@ -34,6 +34,7 @@ class TestRecorder extends TestCapture {
 (:debug)
 class TestGlowPage extends GlowPage {
     private var _app as TestGlowApp;
+    public var redraws as Number = 0;
 
     public function initialize(app as TestGlowApp, scene as String) {
         _app = app;
@@ -43,6 +44,7 @@ class TestGlowPage extends GlowPage {
     protected function nowMs() as Number { return (_app.testMic as TestGlowMic).clock; }
     protected function isLit() as Boolean { return _app.lit; }
     protected function pop(slide as WatchUi.SlideType) as Void { _app.pops++; }
+    protected function requestRedraw() as Void { redraws++; }
 }
 
 (:debug)
@@ -121,6 +123,7 @@ class GlowAppBench {
 
     public function page() as TestGlowPage { return home.page as TestGlowPage; }
     public function isUp() as Boolean { return home.page != null; }
+    public function dc() as Graphics.Dc { return _dc; }
 
     public function run(ms as Number) as Void {
         for (var i = 0; i < ms / 250; i++) {
@@ -1174,5 +1177,176 @@ function testGlowOnTheDetails(logger as Test.Logger) as Boolean {
     Test.assert(f.quietPhone());
     f.glowHeld = false;
     Test.assert(!f.quietPhone());
+    return true;
+}
+
+(:debug)
+function testGlowPageGuideRingCleanup() as Void {
+    var t = new GlowAppBench(testGlowOffer(1, 0, "a"), VoiceProto.LAUNCH_OK);
+    t.open(); // SHOWS_GUIDE (not guided yet)
+    var p = t.page();
+    Test.assertEqual(p.shows(), GlowPage.SHOWS_GUIDE);
+    t.run(1000); // pass WAKE_MS (900ms)
+    t.tap(50, 20); // above 72% so guide card stays up, ring starts!
+    Test.assertEqual(p.shows(), GlowPage.SHOWS_GUIDE);
+    Test.assertEqual(p.testPeriod(), 50);
+    p.onUpdate(t.dc());
+    for (var b = 0; b < 27; b++) { // 27 * 50ms = 1350ms (< RING_MS 1400ms)
+        t.glow.mic.clock += 50;
+        p.beat();
+        p.onUpdate(t.dc());
+    }
+    var rb = p.redraws;
+    t.glow.mic.clock += 50; // 1400ms == RING_MS: ring just ended on SHOWS_GUIDE!
+    p.beat();
+    Test.assertEqual(p.redraws, rb + 1); // final cleanup redraw fired solely because _drawnRing was true!
+    p.onUpdate(t.dc()); // clears _drawnRing = false
+    var rbAfter = p.redraws;
+    t.glow.mic.clock += 50;
+    p.beat();
+    Test.assertEqual(p.redraws, rbAfter); // no extra redraw once ring is cleared!
+    t.closeAndSettle();
+}
+
+(:debug)
+function testGlowPageVoiceWordCycle() as Void {
+    var t = new GlowAppBench(testGlowOffer(1, 1, "a"), VoiceProto.LAUNCH_OK);
+    t.app.glowKept().keepWords("r1", TEST_WORDS);
+    t.toVoice();
+    var p = t.page();
+    Test.assertEqual(p.shows(), GlowPage.SHOWS_VOICE);
+    Test.assertEqual(t.glow.mic.voice(), GlowMic.VOICE_ON);
+    p.onUpdate(t.dc());
+    var sawAppear = false;
+    var sawErase = false;
+    for (var wStep = 0; wStep < 30; wStep++) {
+        var beforeKey = p.testDrawnWordKey();
+        var rw = p.redraws;
+        t.glow.mic.clock += 500;
+        p.beat();
+        if (p.redraws > rw) {
+            p.onUpdate(t.dc());
+            var afterKey = p.testDrawnWordKey();
+            if (beforeKey < 0 && afterKey >= 0) {
+                sawAppear = true;
+            } else if (sawAppear && beforeKey >= 0 && afterKey < 0) {
+                sawErase = true;
+                break;
+            }
+        }
+    }
+    Test.assert(sawAppear && sawErase);
+    t.closeAndSettle();
+}
+
+(:debug)
+function testGlowPageTimerReuseLeak() as Void {
+    var t = new GlowAppBench(testGlowOffer(1, 0, "a"), VoiceProto.LAUNCH_OK);
+    t.app.glowKept().setGuided(true);
+    var memAfter1 = 0;
+    for (var cyc = 0; cyc < 20; cyc++) {
+        t.open();
+        t.run(500);
+        t.page().onUpdate(t.dc());
+        t.page().leave();
+        t.afterwards();
+        t.run(500);
+        if (cyc == 1) {
+            memAfter1 = System.getSystemStats().usedMemory;
+        }
+    }
+    var memAfter20 = System.getSystemStats().usedMemory;
+    Test.assertEqual(memAfter20, memAfter1);
+}
+
+(:debug)
+function testGlowPageNotesOcclusionAndDirty(logger as Test.Logger) as Void {
+    var skipped = 0;
+    var fired = 0;
+    var t = new GlowAppBench(testGlowOffer(1, 0, "a"), VoiceProto.LAUNCH_OK);
+    t.app.glowKept().setGuided(true);
+    t.open();
+    t.run(2000); // settled in SHOWS_NOTES with 4 boxes (feel/body/moment/mind)
+    var p = t.page();
+    p.onUpdate(t.dc());
+    // Core #2 near b2's rounded corner MUST NOT be occluded (-1); every occluded core MUST have drawnRadius == -1!
+    Test.assertEqual(p.testCoreBox(2), -1);
+    var occCount = 0;
+    for (var ci = 0; ci < 12; ci++) {
+        if (p.testCoreBox(ci) >= 0) {
+            occCount++;
+            Test.assertEqual(p.testDrawnRadius(ci), -1);
+        }
+    }
+    Test.assert(occCount >= 3);
+
+    for (var step = 0; step < 40; step++) {
+        var r0 = p.redraws;
+        t.glow.mic.clock += 500;
+        p.beat();
+        if (p.redraws > r0) {
+            fired++;
+            p.onUpdate(t.dc());
+        } else {
+            skipped++;
+        }
+    }
+    Test.assert(skipped > 0 && fired > 0);
+
+    // 3. Key-picked static _note (no ring): does NOT run at FAST_MS (50ms), and expires cleanly!
+    t.key(WatchUi.KEY_DOWN); // mark "feel"
+    t.key(WatchUi.KEY_ENTER); // open feel
+    t.key(WatchUi.KEY_DOWN); // mark first feel note
+    t.key(WatchUi.KEY_ENTER); // pick note via keys (no touch ring!)
+    Test.assert(p.taken() != null);
+    Test.assert(p.testPeriod() > 50); // NOT running 20 FPS FAST_MS!
+    p.onUpdate(t.dc());
+    t.run(2000);
+    Test.assert(p.taken() == null);
+
+    // 4. Dimmed onUpdate() invalidates _drawnValid so next lit beat() triggers a redraw!
+    p.onUpdate(t.dc());
+    t.app.lit = false;
+    p.onUpdate(t.dc());
+    t.app.lit = true;
+    var rd = p.redraws;
+    t.glow.mic.clock += 50;
+    p.beat();
+    Test.assert(p.redraws > rd);
+
+    // 5. Short page (< 4 items): navigate to 1-item recent page (4 top + 1 recent = 5 rows -> page 2 has 1 item!)
+    t.swipeUp(60); // page 2 of top has only 1 recent item!
+    Test.assertEqual(p.firstRow(), 4);
+    p.onUpdate(t.dc());
+    var box23Drawn = false;
+    for (var cj = 0; cj < 12; cj++) {
+        var bIdx = p.testCoreBox(cj);
+        if (bIdx >= 2 && p.testDrawnRadius(cj) >= 0) {
+            box23Drawn = true;
+        }
+    }
+    Test.assert(box23Drawn);
+
+    // 6. stop() nulls _timer (zero reference cycle when closed).
+    p.leave();
+    t.afterwards();
+    Test.assert(!p.isMoving() && p.testTimerNull());
+    logger.debug("GlowPage dirty-check (" + skipped + " skipped/" + fired + " fired), ring/word/occlusion & 20-cycle timer leak verified");
+}
+
+(:test)
+function testGlowPageDirtyCheckOcclusionAndTimer(logger as Test.Logger) as Boolean {
+    // 1. Touch ring crossing RING_MS on SHOWS_GUIDE (0 stars!) MUST fire final cleanup redraw via _drawnRing,
+    //    and subsequent beat MUST NOT redraw (non-vacuous falsification of _drawnRing!).
+    testGlowPageGuideRingCleanup();
+
+    // 2..6. Occlusion geometry, dirty-check skip/fire, static _note pace, dim invalidation, short page & timer null.
+    testGlowPageNotesOcclusionAndDirty(logger);
+
+    // 7. SHOWS_VOICE word appear & word erase redraw check (_drawnWordKey transitions -1 -> >=0 -> -1).
+    testGlowPageVoiceWordCycle();
+
+    // 8. 20 open/close cycles with reused Timer: zero heap growth between cycle 1 and cycle 20!
+    testGlowPageTimerReuseLeak();
     return true;
 }

@@ -23,6 +23,12 @@ class TestGlowMic extends GlowMic {
     private var _from as Number = testClock;
     public var zone as Number = 60;
     public var queue as GlowMicQueue?;        // while it runs, and until it has said it is done
+    public var registeredQueue as GlowMicQueue?;
+    public var initCalls as Number = 0;
+    public var simState as Number = Capture.CAPTURE_UNINITIALIZED;
+    public var stopLeavesUninitialized as Boolean = false;
+    public var failOnStart as Boolean = false;
+    public var hangStop as Boolean = false;
     public var starts as Number = 0;
     public var refuses as Boolean = false;
     public var pageMs as Number = 1000;
@@ -49,16 +55,29 @@ class TestGlowMic extends GlowMic {
     protected function zoneMin() as Number { return zone; }
     protected function bytesPerSec() as Number { return rate; }
 
-    protected function startCapture(pQueue as GlowMicQueue) as Void {
+    protected function captureState() as Number {
+        return _running ? Capture.CAPTURE_CAPTURING : simState;
+    }
+
+    protected function initCapture(pQueue as GlowMicQueue) as Void {
+        if (refuses && !failOnStart) {
+            throw new Lang.Exception();
+        }
+        initCalls++;
+        registeredQueue = pQueue;
+        simState = Capture.CAPTURE_STOPPED;
+    }
+
+    protected function doStartCapture() as Void {
         Test.assert(!_running && queue == null); // never while the last one is still going off, or right after
         Test.assert(clock - _offAt >= 1000);
-        if (refuses) {
+        if (refuses || failOnStart) {
             throw new Lang.Exception();
         }
         starts++;
         pagesOf.add(next);
         clock += 105;
-        queue = pQueue;
+        queue = registeredQueue;
         _running = true;
         _sound = 0;
         _paged = 0;
@@ -71,6 +90,7 @@ class TestGlowMic extends GlowMic {
             return false;
         }
         _running = false;
+        simState = stopLeavesUninitialized ? Capture.CAPTURE_UNINITIALIZED : Capture.CAPTURE_STOPPED;
         clock += 300;
         _stopping = 2;
         return true;
@@ -111,7 +131,7 @@ class TestGlowMic extends GlowMic {
                     _bytes = _bytes.slice(n, null) as ByteArray;
                 }
             }
-        } else {
+        } else if (!hangStop) {
             _stopping--;
             if (_stopping == 0) {
                 page(true); // what was in it at the stop
@@ -895,5 +915,78 @@ function testGlowClosesInOneCall(logger as Test.Logger) as Boolean {
         Test.assert(t.mic.isWhole());
         t.close();
     }
+    return true;
+}
+
+(:test)
+function testGlowMicReuseAndTimeoutRecovery(logger as Test.Logger) as Boolean {
+    // 1. Repeated starts with CAPTURE_STOPPED reuse init #1 and its callback queue (initCalls == 1).
+    var t = new GlowMicBench(1000);
+    t.mic.open(true);
+    t.run(5000);
+    Test.assertEqual(t.mic.voice(), GlowMic.VOICE_ON);
+    Test.assertEqual(t.mic.initCalls, 1);
+    var q1 = t.mic.registeredQueue;
+    Test.assert(q1 != null);
+    t.mic.want(false);
+    t.run(3000);
+    Test.assertEqual((q1 as GlowMicQueue).testHeldChunks(), 0); // zero ByteArrays retained on close!
+    t.mic.want(true);
+    t.run(5000);
+    Test.assertEqual(t.mic.voice(), GlowMic.VOICE_ON);
+    Test.assertEqual(t.mic.starts, 2);
+    Test.assertEqual(t.mic.initCalls, 1); // reused without re-init!
+    Test.assert(t.mic.registeredQueue == q1);
+    t.close();
+    Test.assertEqual((q1 as GlowMicQueue).testHeldChunks(), 0);
+    Test.assert(t.check() > 0);
+
+    // 2. CAPTURE_UNINITIALIZED after stop forces re-init (initCalls == 2).
+    var t2 = new GlowMicBench(1000);
+    t2.mic.stopLeavesUninitialized = true;
+    t2.mic.open(true);
+    t2.run(5000);
+    t2.mic.want(false);
+    t2.run(3000);
+    t2.mic.want(true);
+    t2.run(5000);
+    Test.assertEqual(t2.mic.initCalls, 2);
+    t2.close();
+
+    // 3. initCapture succeeds, doStartCapture throws -> resets _initialized so next start re-inits.
+    var t3 = new GlowMicBench(1000);
+    t3.mic.failOnStart = true;
+    t3.mic.open(true);
+    t3.run(2000);
+    Test.assertEqual(t3.mic.voice(), GlowMic.VOICE_FAILED);
+    Test.assertEqual(t3.mic.initCalls, 1);
+    t3.mic.failOnStart = false;
+    t3.mic.want(true);
+    t3.run(5000);
+    Test.assertEqual(t3.mic.voice(), GlowMic.VOICE_ON);
+    Test.assertEqual(t3.mic.initCalls, 2);
+    t3.close();
+
+    // 4. STOPPING timeout drops late callbacks on reused queue and resets _initialized.
+    var t4 = new GlowMicBench(1000);
+    t4.mic.open(true);
+    t4.run(5000);
+    var q4 = t4.mic.registeredQueue as GlowMicQueue;
+    t4.mic.hangStop = true; // OS never fires onComplete -> triggers STOP_MS timeout
+    t4.mic.want(false);
+    t4.run(6000); // DRAW_MS (1000) + STOP_MS (3000) + REST_MS (1000) -> OFF!
+    t4.mic.queue = null;
+    t4.mic.hangStop = false;
+    // Late callbacks arriving after timeout must be dropped cleanly
+    q4.onData(new [128]b);
+    q4.onComplete();
+    Test.assertEqual(q4.testHeldChunks(), 0);
+    Test.assert(!q4.done);
+    t4.mic.want(true);
+    t4.run(5000);
+    Test.assertEqual(t4.mic.voice(), GlowMic.VOICE_ON);
+    Test.assertEqual(t4.mic.initCalls, 2); // forced re-init after STOPPING timeout!
+    t4.close();
+    logger.debug("GlowMic persistent queue reuse, zero retention & timeout recovery verified");
     return true;
 }

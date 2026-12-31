@@ -1741,10 +1741,15 @@ class TestRing extends VoiceStorageRing {
     public var badReadKey as Number?;
     public var refuseSlabs as Boolean = false;
     public var refuseBgMeta as Boolean = false;
+    public var refuseFgMeta as Boolean = false;
     public var allowSlabs as Number = 0;
+    public var fgMetaWrites as Number = 0;
+    public var logWrites as Boolean = false;
+    public var writeLog as Array<Number>;
 
     public function initialize(key as Number?) {
         badReadKey = key;
+        writeLog = [] as Array<Number>;
         VoiceStorageRing.initialize();
     }
 
@@ -1766,11 +1771,20 @@ class TestRing extends VoiceStorageRing {
         if (refuseBgMeta && key == VoiceProto.K_BG_META) {
             throw new Lang.Exception();
         }
+        if (refuseFgMeta && key == VoiceProto.K_FG_META) {
+            throw new Lang.Exception();
+        }
         if (refuseSlabs && key >= 0) {
             if (allowSlabs == 0) {
                 throw new Lang.Exception();
             }
             allowSlabs--;
+        }
+        if (key == VoiceProto.K_FG_META) {
+            fgMetaWrites++;
+        }
+        if (logWrites) {
+            writeLog.add(key);
         }
         VoiceStorageRing.writeValue(key, value);
     }
@@ -2625,5 +2639,743 @@ function testEmptyLastChunkStillClosesTheClip(logger as Test.Logger) as Boolean 
     testExpectClip(new VoiceStorageRing(), 3, new [8192]b);
     Storage.clearValues();
     logger.debug("An empty last chunk leaves the closing slab its audio");
+    return true;
+}
+
+(:debug)
+class TestOggCollectSink {
+    public var out as ByteArray;
+    public var chunks as Number = 0;
+    public var refuseNext as Boolean = false;
+    public var rotated as Number = 0;
+    public var segs as Array<ByteArray>;
+
+    public function initialize() {
+        out = new [0]b;
+        segs = [] as Array<ByteArray>;
+    }
+
+    public function emitHeaderBytes(ring as VoiceStorageRing, hdr as ByteArray, now as Number) as Boolean {
+        if (refuseNext) { return false; }
+        chunks++;
+        out.addAll(hdr);
+        return true;
+    }
+
+    public function emitAudioBytes(ring as VoiceStorageRing, b as ByteArray, now as Number) as Boolean {
+        if (refuseNext) { return false; }
+        chunks++;
+        out.addAll(b);
+        return true;
+    }
+
+    public function emitFinalSegmentChunk(ring as VoiceStorageRing, b as ByteArray, now as Number) as Boolean {
+        if (refuseNext) { return false; }
+        chunks++;
+        out.addAll(b);
+        segs.add(out);
+        out = new [0]b;
+        return true;
+    }
+
+    public function onOggSegmentRotated(now as Number) as Void {
+        rotated++;
+    }
+}
+
+(:test)
+function testOggSplitterFastCrcAndCoalescing(logger as Test.Logger) as Boolean {
+    Storage.clearValues();
+    var ring = new VoiceStorageRing();
+    var opusHead = [0x4F, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64, 1, 1, 0x38, 0x01, 0x80, 0x3E, 0, 0, 0, 0, 0]b;
+    var opusTags = [0x4F, 0x70, 0x75, 0x73, 0x54, 0x61, 0x67, 0x73, 4, 0, 0, 0, 0x74, 0x65, 0x73, 0x74]b;
+    var serial = -0x12345679; // MSB set (signed negative 32-bit)
+    var p0 = testBuildSyntheticOggPage(0x02, 0l, serial, 0, opusHead);
+    var p1 = testBuildSyntheticOggPage(0x00, 0l, serial, 1, opusTags);
+
+    // Build stream with: normal pages, -1l continuation page, 0-payload page (_nseg=0), and max-lace page (_nseg=255)
+    var body = new [0]b;
+    var gran20h = 3456000000l; // > 2^31
+    for (var i = 0; i < 12; i++) {
+        var pay = new [700]b;
+        pay[0] = (i * 19 + 5) & 0xFF;
+        pay[699] = (i * 37 + 11) & 0xFF;
+        var g = (i == 4) ? -1l : (gran20h + (i + 1).toLong() * 48000l);
+        body.addAll(testBuildSyntheticOggPage(0x00, g, serial, i + 2, pay));
+    }
+    // 0-payload page (_nseg == 0)
+    var pZero = testBuildSyntheticOggPage(0x00, gran20h + 624000l, serial, 14, new [0]b);
+    // Max-lacing page (_nseg == 255: 254 * 255 + 1 = 64771 B? Keep 255 x 1B = 255B lacing with _nseg=255!)
+    var pMax = new [27 + 255 + 255]b;
+    pMax[0] = 0x4F; pMax[1] = 0x67; pMax[2] = 0x67; pMax[3] = 0x53; pMax[4] = 0x00; pMax[5] = 0x00;
+    var gMax = gran20h + 672000l;
+    for (var gi = 0; gi < 8; gi++) { pMax[6 + gi] = ((gMax >> (gi * 8)) & 0xFFl).toNumber(); }
+    for (var si = 0; si < 4; si++) { pMax[14 + si] = (serial >> (si * 8)) & 0xFF; }
+    pMax[18] = 15;
+    pMax[26] = 255;
+    for (var li = 0; li < 255; li++) { pMax[27 + li] = 1; pMax[27 + 255 + li] = (li * 7) & 0xFF; }
+    var crcMax = testOggCrcFull(pMax, 0, pMax.size());
+    for (var ci = 0; ci < 4; ci++) { pMax[22 + ci] = (crcMax >> (ci * 8)) & 0xFF; }
+    body.addAll(pZero);
+    body.addAll(pMax);
+
+    // 1. Non-rebasing coalescing: 2048 B chunks produce strictly fewer output chunks than page count * 2,
+    //    and -1l continuation page preserves segAudioDurationMs().
+    var spFast = new VoiceOggSplitter();
+    var skFast = new TestOggCollectSink();
+    var hdrAll = p0.slice(0, null) as ByteArray;
+    hdrAll.addAll(p1);
+    Test.assert(spFast.feed(hdrAll, false, skFast, ring, 0));
+    skFast.chunks = 0;
+    for (var off = 0; off < body.size(); off += 2048) {
+        var end = (off + 2048 < body.size()) ? (off + 2048) : body.size();
+        Test.assert(spFast.feed(body.slice(off, end) as ByteArray, false, skFast, ring, off));
+    }
+    Test.assert(skFast.chunks < 12); // coalesced 14 pages across ~5 2048B chunks (without coalescing >= 28)
+    Test.assertEqual(spFast.segAudioDurationMs(), (gMax / 48l).toNumber());
+
+    // Refused chunk in non-rebasing fast-path must NOT advance segAudioDurationMs()
+    var beforeMs = spFast.segAudioDurationMs();
+    skFast.refuseNext = true;
+    var pNext = testBuildSyntheticOggPage(0x00, gMax + 48000l, serial, 16, new [300]b);
+    Test.assert(!spFast.feed(pNext, false, skFast, ring, 9999));
+    Test.assertEqual(spFast.segAudioDurationMs(), beforeMs);
+
+    // 2. Differential check: 1 B, 17 B, 512 B, and 2048 B chunking across rotation + rebasing + _nseg=0/255
+    //    must produce byte-for-byte identical segments with bit-exact RFC 3533 CRC-32.
+    var partA = hdrAll.slice(0, null) as ByteArray;
+    var cutOff = 0;
+    for (var pi = 0; pi < 3; pi++) {
+        var nsA = body[cutOff + 26] & 0xFF;
+        var blA = 0;
+        for (var liA = 0; liA < nsA; liA++) { blA += body[cutOff + 27 + liA] & 0xFF; }
+        cutOff += 27 + nsA + blA;
+    }
+    partA.addAll(body.slice(0, cutOff) as ByteArray);
+    var partB = body.slice(cutOff, body.size()) as ByteArray;
+    var sizes = [1, 17, 512, 2048] as Array<Number>;
+    var refSeg0 = null as ByteArray?;
+    var refSeg1 = null as ByteArray?;
+    for (var si2 = 0; si2 < sizes.size(); si2++) {
+        var step = sizes[si2];
+        var sp = new VoiceOggSplitter();
+        var sk = new TestOggCollectSink();
+        for (var pos = 0; pos < partA.size(); pos += step) {
+            var end = (pos + step < partA.size()) ? (pos + step) : partA.size();
+            Test.assert(sp.feed(partA.slice(pos, end) as ByteArray, false, sk, ring, pos));
+        }
+        for (var pos2 = 0; pos2 < partB.size(); pos2 += step) {
+            var end2 = (pos2 + step < partB.size()) ? (pos2 + step) : partB.size();
+            Test.assert(sp.feed(partB.slice(pos2, end2) as ByteArray, sk.rotated == 0, sk, ring, partA.size() + pos2));
+        }
+        Test.assertEqual(sk.rotated, 1);
+        Test.assertEqual(sk.segs.size(), 1);
+        var seg0 = sk.segs[0];
+        var seg1 = sk.out;
+        testVerifyStandaloneOgg(seg0, 3, true, gran20h + 48000l);
+        // Verify every page CRC in rebased seg1 (includes -1l continuation, _nseg=0, _nseg=255!)
+        var pOff = 0;
+        var pages1 = 0;
+        while (pOff < seg1.size()) {
+            var ns = seg1[pOff + 26] & 0xFF;
+            var bl = 0;
+            for (var ll = 0; ll < ns; ll++) { bl += seg1[pOff + 27 + ll] & 0xFF; }
+            var pl = 27 + ns + bl;
+            var sc = (seg1[pOff + 22] & 0xFF) | ((seg1[pOff + 23] & 0xFF) << 8) | ((seg1[pOff + 24] & 0xFF) << 16) | ((seg1[pOff + 25] & 0xFF) << 24);
+            Test.assertEqual(sc, testOggCrcFull(seg1, pOff, pl));
+            pOff += pl;
+            pages1++;
+        }
+        Test.assertEqual(pOff, seg1.size());
+        Test.assert(pages1 >= 5);
+        if (refSeg0 == null) {
+            refSeg0 = seg0;
+            refSeg1 = seg1;
+        } else {
+            Test.assert(seg0.equals(refSeg0 as ByteArray));
+            Test.assert(seg1.equals(refSeg1 as ByteArray));
+        }
+    }
+
+    // 3. Straddling header with wantRotate flip (false on chunk 1, true on chunk 2) + corrupt magic fallback
+    var spStrad = new VoiceOggSplitter();
+    var skStrad = new TestOggCollectSink();
+    Test.assert(spStrad.feed(hdrAll, false, skStrad, ring, 0));
+    var pA = testBuildSyntheticOggPage(0x00, 48000l, serial, 2, new [400]b);
+    var pB = testBuildSyntheticOggPage(0x00, 96000l, serial, 3, new [400]b);
+    var ab = pA.slice(0, null) as ByteArray;
+    ab.addAll(pB);
+    Test.assert(spStrad.feed(ab.slice(0, pA.size() + 10) as ByteArray, false, skStrad, ring, 100)); // 10B of pB header
+    Test.assert(spStrad.feed(ab.slice(pA.size() + 10, ab.size()) as ByteArray, true, skStrad, ring, 200)); // flips wantRotate!
+    Test.assertEqual(skStrad.rotated, 1);
+    testVerifyStandaloneOgg(skStrad.segs[0], 4, true, 48000l);
+
+    var spBad = new VoiceOggSplitter();
+    var skBad = new TestOggCollectSink();
+    Test.assert(spBad.feed(hdrAll, false, skBad, ring, 0));
+    var bad = pA.slice(0, null) as ByteArray;
+    bad.addAll([0x4F, 0x67, 0xFF, 0x53, 0x00, 0xAA, 0xBB]b);
+    Test.assert(spBad.feed(bad.slice(0, pA.size() + 2) as ByteArray, false, skBad, ring, 100));
+    Test.assert(spBad.feed(bad.slice(pA.size() + 2, bad.size()) as ByteArray, false, skBad, ring, 200));
+    Test.assert(!spBad.isActive());
+    Test.assertEqual(skBad.out.size(), hdrAll.size() + bad.size());
+
+    // 4. Coalesced 2048 B chunks into VoiceStorageRing stay within slab ceiling (<= 10,270 B)
+    Storage.clearValues();
+    var ringSz = new VoiceStorageRing();
+    var spSz = new VoiceOggSplitter();
+    var engSz = new VoiceCaptureEngine();
+    engSz.testEnterRunning(1, 0);
+    Test.assert(spSz.feed(hdrAll, false, engSz, ringSz, 0));
+    for (var k = 0; k < 20; k++) {
+        var pg = testBuildSyntheticOggPage(0x00, (k + 1).toLong() * 48000l, serial, k + 2, new [1200]b);
+        for (var o = 0; o < pg.size(); o += 2048) {
+            var e2 = (o + 2048 < pg.size()) ? (o + 2048) : pg.size();
+            Test.assert(spSz.feed(pg.slice(o, e2) as ByteArray, false, engSz, ringSz, k * 500));
+        }
+    }
+    Test.assert(ringSz.flushSegmentTail(10000, false));
+    for (var sq = 0; sq < ringSz.headSeq(); sq++) {
+        var sl = ringSz.readSlab(sq) as ByteArray;
+        Test.assert(sl.size() <= VoiceProto.HDR_SIZE + VoiceProto.SLAB_TARGET_BYTES + 2048);
+    }
+    Storage.clearValues();
+    logger.debug("Fast CRC-32, base-16 GF2, coalescing, straddling headers & slab ceiling verified");
+    return true;
+}
+
+(:test)
+function testBatchedFgMetaAndWraparoundSafety(logger as Test.Logger) as Boolean {
+    Storage.clearValues();
+    var ring = new TestRing(null);
+    var c8k = new [8192]b;
+
+    // Slab 1 (writeCount==1, isSegStart==true): writes K_FG_META (count=1)
+    // Slabs 2..7: skipped (count stays 1)
+    // Slab 8 (headSeq % 8 == 0): writes K_FG_META (count=2)
+    // Slabs 9..10 (segment 1): skipped; slab 11 (segment 2, isSegStart==true, headSeq==11 % 8 != 0): writes K_FG_META (count=3)!
+    for (var i = 0; i < 10; i++) {
+        Test.assert(ring.appendChunk(c8k, 16, 1, 1795651200, 0, i * 2000, i == 0));
+    }
+    // At this point 9 slabs committed (10th sits in stage): headSeq == 9
+    Test.assertEqual(ring.headSeq(), 9);
+    Test.assertEqual(ring.fgMetaWrites, 2); // slab 1 and slab 8 only!
+    // Start segment 2 on slab 10 (committed when next chunk arrives)
+    Test.assert(ring.appendChunk(c8k, 16, 2, 1795651500, 0, 0, true));
+    Test.assert(ring.appendChunk(c8k, 16, 2, 1795651500, 0, 2000, false));
+    Test.assertEqual(ring.headSeq(), 11);
+    Test.assertEqual(ring.fgMetaWrites, 3); // segment 2 first slab (headSeq=11, not multiple of 8) persisted!
+
+    // Crash after slab 13 (before slab 16): WALK_NEWEST recovers all 13 slabs + END_UNEXPECTED!
+    Test.assert(ring.appendChunk(c8k, 16, 2, 1795651500, 0, 4000, false));
+    Test.assert(ring.appendChunk(c8k, 16, 2, 1795651500, 0, 6000, false));
+    Test.assertEqual(ring.headSeq(), 13);
+    Test.assertEqual(ring.fgMetaWrites, 3); // K_FG_META[0] is still 11 (< 13)
+    var recRing = new VoiceStorageRing();
+    Test.assertEqual(recRing.headSeq(), 13);
+    Test.assertEqual(recRing.pendingCount(), 13);
+    var recCtrl = new VoiceController(VoiceProto.LAUNCH_OK);
+    recCtrl.testStopTimer();
+    Test.assertEqual(recCtrl.lastEndReason(), VoiceProto.END_UNEXPECTED);
+    Test.assertEqual(recCtrl.pendingCount(), 13);
+
+    // Start / seal / stop K_FG_META persistence verification
+    Storage.clearValues();
+    var pCtrl = new VoiceController(VoiceProto.LAUNCH_OK);
+    pCtrl.testStopTimer();
+    var pCap = new TestCapture();
+    var pTx = new TestTransport();
+    var pRing = new TestRing(null);
+    pCtrl.testUseHardware(pCap, pTx);
+    pCtrl.testUseRing(pRing);
+    pRing.fgMetaWrites = 0;
+    Test.assert(pCtrl.start());
+    Test.assert(pRing.fgMetaWrites >= 1); // start persisted K_FG_META
+    var wAfterStart = pRing.fgMetaWrites;
+    var clipBytes = testSilentOgg(2, 0, 811);
+    pCap.testCallbacks().onData(clipBytes);
+    pCtrl.onMasterTick();
+    pRing.fgMetaWrites = 0;
+    pCtrl.stop();
+    pCap.testCallbacks().onComplete();
+    pCtrl.onMasterTick();
+    Test.assert(pRing.fgMetaWrites >= 2); // seal (extraFlags!=0) AND finalizeStoppedSession (fgActive=0) persisted!
+    Test.assertEqual((VoiceProto.readIntArray(VoiceProto.K_FG_META, 7) as Array<Number>)[2], 0);
+    Test.assert(wAfterStart >= 1);
+
+    // Wraparound safety: headSeq == RING_CAP (960) with RAM _ackedSeq=5 > _savedAckedSeq=-1
+    Storage.clearValues();
+    for (var s = 0; s < VoiceProto.RING_CAP; s++) {
+        testPutSlab(s, 1);
+    }
+    VoiceProto.writeIntArray(VoiceProto.K_FG_META, [VoiceProto.RING_CAP, -1, 1, 0, 1, 1795651200, 1795651200] as Array<Number>);
+    var wRing = new TestRing(null);
+    Test.assertEqual(wRing.headSeq(), VoiceProto.RING_CAP);
+    Test.assert(wRing.onAckConfirmed(5)); // RAM ack=5, K_FG_META[1] still -1!
+    // Stage 8 KB, then next chunk triggers commitSlab for seq 960 (slot 0).
+    Test.assert(wRing.appendChunk(c8k, 16, 2, 1795651900, 0, 0, true));
+    // If K_FG_META write throws, slot 0 MUST remain untouched (still seq 0)!
+    wRing.refuseFgMeta = true;
+    Test.assert(!wRing.appendChunk(c8k, 16, 2, 1795651900, 0, 2000, false));
+    var s0Before = wRing.readSlab(0) as ByteArray;
+    Test.assertEqual(GlowProto.u32(s0Before, 8), 0);
+    // Fresh ring with same state: log write order — K_FG_META (-1) MUST be written BEFORE slot 0!
+    var wRing2 = new TestRing(null);
+    Test.assert(wRing2.onAckConfirmed(5));
+    Test.assert(wRing2.appendChunk(c8k, 16, 2, 1795651900, 0, 0, true));
+    wRing2.logWrites = true;
+    Test.assert(wRing2.appendChunk(c8k, 16, 2, 1795651900, 0, 2000, false)); // commits 960 -> slot 0
+    Test.assert(wRing2.appendChunk(c8k, 16, 2, 1795651900, 0, 4000, false)); // commits 961 -> slot 1 (961 % 8 != 0)
+    Test.assert(wRing2.writeLog.size() >= 2);
+    Test.assertEqual(wRing2.writeLog[0], VoiceProto.K_FG_META);
+    Test.assertEqual(wRing2.writeLog[1], 0);
+    // Crash right after 961 (without persisting 961): restore keeps pendingCount <= RING_CAP and matching seqs!
+    var afterWrap = new VoiceStorageRing();
+    Test.assertEqual(afterWrap.headSeq(), VoiceProto.RING_CAP + 2);
+    Test.assert(afterWrap.pendingCount() <= VoiceProto.RING_CAP);
+    var sl960 = afterWrap.readSlab(VoiceProto.RING_CAP) as ByteArray;
+    var sl961 = afterWrap.readSlab(VoiceProto.RING_CAP + 1) as ByteArray;
+    Test.assertEqual(GlowProto.u32(sl960, 8), VoiceProto.RING_CAP);
+    Test.assertEqual(GlowProto.u32(sl961, 8), VoiceProto.RING_CAP + 1);
+
+    // forceCompactEmpty() MUST reset _savedAckedSeq = -1: if K_FG_META write fails during
+    // reclaimDeliveredOnIdle() at headSeq >= RING_CAP, the next wraparound commitSlab MUST refuse
+    // while refuseFgMeta==true, and pre-flush K_FG_META before writing the slot once re-enabled!
+    Storage.clearValues();
+    VoiceProto.writeIntArray(VoiceProto.K_FG_META, [VoiceProto.RING_CAP, VoiceProto.RING_CAP - 1, 0, 0, 2, 1795651900, 1795651900] as Array<Number>);
+    var cRing = new TestRing(null);
+    Test.assertEqual(cRing.headSeq(), VoiceProto.RING_CAP);
+    Test.assertEqual(cRing.pendingCount(), 0);
+    cRing.refuseFgMeta = true;
+    cRing.reclaimDeliveredOnIdle(2, 1795651900); // Storage.clearValues() succeeds; persistFgMeta throws -> _savedAckedSeq == -1!
+    Test.assertEqual(cRing.resetCount(), 1);
+    Test.assert(cRing.appendChunk(c8k, 16, 3, 1795652000, 0, 0, true));
+    Test.assert(!cRing.appendChunk(c8k, 16, 3, 1795652000, 0, 2000, false)); // MUST refuse commit without K_FG_META!
+    Test.assert(Storage.getValue(0) == null); // slot 0 untouched!
+    cRing.refuseFgMeta = false;
+    cRing.logWrites = true;
+    Test.assert(cRing.flushSegmentTail(2000, false));
+    Test.assert(cRing.writeLog.size() >= 2);
+    Test.assertEqual(cRing.writeLog[0], VoiceProto.K_FG_META);
+    Test.assertEqual(cRing.writeLog[1], 0);
+    Storage.clearValues();
+    logger.debug("Batched K_FG_META, lifecycle persists & wraparound/compact pre-flush verified");
+    return true;
+}
+
+(:debug)
+class TestDimView extends VoiceView {
+    public function initialize(ctrl as VoiceController) { VoiceView.initialize(ctrl); }
+    protected function style() as SunArc.Style { return SunArc.STYLE_DIM; }
+}
+
+(:debug)
+class TestStaleCtrl extends VoiceController {
+    public var fakeNow as Number = -50000; // negative timer (25-day rollover)
+    public var fakePhone as Boolean = true;
+    public var linkReads as Number = 0;
+    public var overrideFields as Boolean = false;
+    public var ovLastEnd as Number = VoiceProto.END_NONE;
+    public var ovElapSec as Number = 0;
+    public var ovPending as Number = 0;
+    public var ovLinked as Boolean = false;
+    public var ovPhoneAgo as Number = -1;
+    public var ovGlowHeld as Boolean = false;
+    public var ovGlowEnded as Boolean = false;
+
+    public function initialize() { VoiceController.initialize(VoiceProto.LAUNCH_OK); }
+    protected function timerMs() as Number { return fakeNow; }
+    protected function readPhoneConnected() as Boolean {
+        linkReads++;
+        return fakePhone;
+    }
+
+    public function effectiveLastEnd() as Number {
+        return overrideFields ? ovLastEnd : VoiceController.effectiveLastEnd();
+    }
+
+    public function sessionStartEpoch() as Number {
+        if (!overrideFields) { return VoiceController.sessionStartEpoch(); }
+        return (ovElapSec > 0) ? (Time.now().value() - ovElapSec) : 0;
+    }
+
+    public function pendingCount() as Number {
+        return overrideFields ? ovPending : VoiceController.pendingCount();
+    }
+
+    public function isPhoneLinked() as Boolean {
+        return overrideFields ? ovLinked : VoiceController.isPhoneLinked();
+    }
+
+    public function lastPhoneAckEpoch() as Number {
+        if (!overrideFields) { return VoiceController.lastPhoneAckEpoch(); }
+        return (ovLinked && ovPhoneAgo >= 0) ? (Time.now().value() - ovPhoneAgo) : 0;
+    }
+
+    public function isGlowHeld() as Boolean {
+        return overrideFields ? ovGlowHeld : VoiceController.isGlowHeld();
+    }
+
+    public function isGlowEnded() as Boolean {
+        return overrideFields ? ovGlowEnded : VoiceController.isGlowEnded();
+    }
+
+    public function getSnapshot() as VoiceSnapshot {
+        var s = VoiceController.getSnapshot();
+        if (!overrideFields) {
+            return s;
+        }
+        var now = Time.now().value();
+        var startEp = (ovElapSec > 0) ? (now - ovElapSec) : null;
+        var phoneEp = (ovLinked && ovPhoneAgo >= 0) ? (now - ovPhoneAgo) : null;
+        var heldSec = (ovPending * 9050) / 3700;
+        return new VoiceSnapshot(
+            s.phase, s.reason, ovLastEnd, s.lastEndEpoch, startEp, heldSec,
+            s.capSec, ovPending, cachedPhoneConnected(), ovLinked, phoneEp,
+            s.tzLat100, s.tzLon100, s.touchLocked, s.interrupted,
+            s.launchBlockReason, ovGlowHeld, ovGlowEnded
+        );
+    }
+}
+
+(:test)
+function testVoiceViewIsStaleFullMatrix(logger as Test.Logger) as Boolean {
+    Storage.clearValues();
+    var ctrl = new TestStaleCtrl();
+    ctrl.testStopTimer();
+    var cap = new TestCapture();
+    var tx = new TestTransport();
+    ctrl.testUseHardware(cap, tx);
+    var view = new VoiceView(ctrl);
+    var ds = System.getDeviceSettings();
+    var dc = (Graphics.createBufferedBitmap({ :width => ds.screenWidth, :height => ds.screenHeight }).get() as Graphics.BufferedBitmap).getDc();
+
+    // Negative timerMs() 1 Hz phoneConnected cache test
+    var r0 = ctrl.linkReads;
+    Test.assert(ctrl.cachedPhoneConnected());
+    Test.assertEqual(ctrl.linkReads, r0 + 1);
+    ctrl.fakeNow += 500;
+    ctrl.fakePhone = false;
+    Test.assert(ctrl.cachedPhoneConnected()); // still cached within 1000 ms
+    Test.assertEqual(ctrl.linkReads, r0 + 1);
+    ctrl.fakeNow += 600; // 1100 ms elapsed (still negative!)
+    Test.assert(!ctrl.cachedPhoneConnected());
+    Test.assertEqual(ctrl.linkReads, r0 + 2);
+    ctrl.fakePhone = true;
+    ctrl.fakeNow += 1100;
+    Test.assert(ctrl.cachedPhoneConnected());
+
+    // STYLE_DIM MUST always return isStale() == true even immediately after onUpdate()
+    var dimView = new TestDimView(ctrl);
+    dimView.onUpdate(dc);
+    Test.assert(dimView.isStale());
+
+    // Initial unrendered view is stale; after draw it is fresh
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+    Test.assert(!view.isStale());
+
+    // _details toggle
+    view.showDetails(true);
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+    Test.assert(!view.isStale());
+
+    // phoneConnected flip
+    ctrl.fakePhone = false;
+    ctrl.fakeNow += 1100;
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+    Test.assert(!view.isStale());
+
+    // onShow() invalidates
+    view.onShow();
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+
+    // Phase & touch lock transitions
+    Test.assert(ctrl.start());
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+    ctrl.setTouchLock(true);
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+
+    // Interrupted transition
+    cap.testCallbacks().onError(Capture.CAPTURE_ERR_BACKGROUNDED);
+    ctrl.onMasterTick();
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+
+    // Stop & dismissLastEndReason on first screen: END_USER_STOP -> END_NONE MUST mark stale!
+    view.showDetails(false);
+    testDrawFresh(view, dc);
+    ctrl.stop();
+    cap.testCallbacks().onComplete();
+    ctrl.onMasterTick();
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+    ctrl.dismissLastEndReason();
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+
+    // First screen (!_details): glow end with _glow.isOwing() clearing (END_STORAGE_FULL -> END_MIC_ERROR)
+    ctrl.overrideFields = true;
+    ctrl.ovLastEnd = VoiceProto.END_STORAGE_FULL;
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+    ctrl.ovLastEnd = VoiceProto.END_MIC_ERROR;
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+    ctrl.ovLastEnd = VoiceProto.END_NONE;
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+
+    // Details page (_details == true): elapsedBucket, heldBucket, phoneBucket, quietPhone, glowHeld, glowEnded
+    view.showDetails(true);
+    ctrl.ovElapSec = 59;
+    ctrl.ovPending = 0;
+    ctrl.ovLinked = true;
+    ctrl.ovPhoneAgo = 119;
+    ctrl.ovGlowHeld = false;
+    ctrl.ovGlowEnded = false;
+    testDrawFresh(view, dc);
+    // elapsedBucket: 59 -> 60 (stale), 60 -> 61 (fresh, same minute!), 61 -> 120 (stale)
+    ctrl.ovElapSec = 60;
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+    ctrl.ovElapSec = 61;
+    Test.assert(!view.isStale());
+    ctrl.ovElapSec = 120;
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+    // heldBucket: 0 -> 1 slab (2s, UnderAMinute: stale), 1 -> 10 slabs (24s, still UnderAMinute: fresh), 10 -> 20 slabs (48s, 1 min: stale)
+    ctrl.ovPending = 1;
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+    ctrl.ovPending = 10;
+    Test.assert(!view.isStale());
+    ctrl.ovPending = 20;
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+    // phoneBucket: 119 -> 120 (stale), 120 -> 179 (fresh, still 2m ago), 179 -> 180 (stale, 3m ago)
+    ctrl.ovPhoneAgo = 120;
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+    ctrl.ovPhoneAgo = 179;
+    Test.assert(!view.isStale());
+    ctrl.ovPhoneAgo = 180;
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+    // quietPhone: 1799 -> 1801 flips quietPhone (false -> true) inside the same 30m bucket -> stale!
+    ctrl.ovPhoneAgo = 1799;
+    testDrawFresh(view, dc);
+    ctrl.ovPhoneAgo = 1801;
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+    // glowHeld & glowEnded toggles
+    ctrl.ovGlowHeld = true;
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+    ctrl.ovGlowEnded = true;
+    Test.assert(view.isStale());
+    testDrawFresh(view, dc);
+    ctrl.overrideFields = false;
+
+    // VoiceTransport 1 Hz cache works at negative timerMs too (even when connected!)
+    var txNeg = new TestNegLinkTransport();
+    var rNeg = new VoiceStorageRing();
+    txNeg.queueStatus(new [VoiceProto.STATUS_SIZE]b);
+    txNeg.tick(rNeg, false);
+    Test.assertEqual(txNeg.asked, 1);
+    txNeg.fakeMs += 400; // still within 1000 ms, negative!
+    txNeg.queueStatus(new [VoiceProto.STATUS_SIZE]b);
+    txNeg.tick(rNeg, false);
+    Test.assertEqual(txNeg.asked, 1); // cached even when phoneConnected()==true!
+    txNeg.fakeMs += 700; // 1100 ms elapsed, still negative!
+    txNeg.queueStatus(new [VoiceProto.STATUS_SIZE]b);
+    txNeg.tick(rNeg, false);
+    Test.assertEqual(txNeg.asked, 2);
+    Storage.clearValues();
+    logger.debug("VoiceView zero-alloc isStale full matrix, STYLE_DIM & negative timer cache verified");
+    return true;
+}
+
+(:debug)
+class TestNegLinkTransport extends VoiceTransport {
+    public var fakeMs as Number = -50000;
+    public var asked as Number = 0;
+
+    public function initialize() { VoiceTransport.initialize(); }
+    protected function timerMs() as Number { return fakeMs; }
+    protected function transmit(message as ByteArray, gen as Number) as Void {
+        onTxResult(gen, true);
+    }
+    public function phoneConnected() as Boolean {
+        asked++;
+        return true;
+    }
+}
+
+(:debug)
+class TestPacedCapture extends TestCapture {
+    public var ctrl as TestPacedCtrl?;
+    public var tickCostMs as Number = 0;
+    public var forceSeal as Boolean = false;
+
+    public function initialize() { TestCapture.initialize(); }
+
+    public function tick(ring as VoiceStorageRing) as Boolean {
+        var c = ctrl;
+        if (c != null) {
+            c.fakeNow += tickCostMs;
+        }
+        var r = TestCapture.tick(ring);
+        if (forceSeal) {
+            forceSeal = false;
+            return true;
+        }
+        return r;
+    }
+}
+
+(:debug)
+class TestPacedTransport extends TestTransport {
+    public var tickCalls as Number = 0;
+    public var lastRequireFull as Boolean = true;
+    public var hadStatusAtTick as Boolean = false;
+
+    public function initialize() { TestTransport.initialize(); }
+
+    public function tick(ring as VoiceStorageRing, requireFullBurst as Boolean) as Void {
+        tickCalls++;
+        lastRequireFull = requireFullBurst;
+        hadStatusAtTick = (status != null);
+        TestTransport.tick(ring, requireFullBurst);
+    }
+}
+
+(:debug)
+class TestPacedCtrl extends VoiceController {
+    public var fakeNow as Number = 10000;
+
+    public function initialize() { VoiceController.initialize(VoiceProto.LAUNCH_OK); }
+    protected function timerMs() as Number { return fakeNow; }
+}
+
+(:debug)
+class TestCountingStaleView extends VoiceView {
+    public var staleCalls as Number = 0;
+
+    public function initialize(ctrl as VoiceController) { VoiceView.initialize(ctrl); }
+
+    public function isStale() as Boolean {
+        staleCalls++;
+        return false;
+    }
+}
+
+(:test)
+function testControllerStickyTickPacing(logger as Test.Logger) as Boolean {
+    Storage.clearValues();
+    var ctrl = new TestPacedCtrl();
+    ctrl.testStopTimer();
+    var cap = new TestPacedCapture();
+    cap.ctrl = ctrl;
+    var tx = new TestPacedTransport();
+    var ring = new TestRing(null);
+    ctrl.testUseHardware(cap, tx);
+    ctrl.testUseRing(ring);
+    Test.assert(ctrl.start());
+    tx.status = null;
+    tx.tickCalls = 0;
+
+    // 1. Over-budget (70ms >= 60ms) segSealed tick defers BLE & SLVS on tick N,
+    //    then tick N+1 flushes with batchOnly==false BEFORE queueing SLVS!
+    cap.tickCostMs = 70;
+    cap.forceSeal = true;
+    ctrl.onMasterTick();
+    Test.assertEqual(tx.tickCalls, 0);
+    Test.assert(tx.status == null); // SLVS not queued yet!
+
+    cap.tickCostMs = 0;
+    ctrl.onMasterTick();
+    Test.assertEqual(tx.tickCalls, 1);
+    Test.assert(!tx.lastRequireFull); // sticky _flushPending preserved batchOnly=false!
+    Test.assert(!tx.hadStatusAtTick); // tail burst ran BEFORE SLVS was queued!
+    Test.assert(tx.status != null);   // SLVS queued right after takeTurns!
+
+    // 2. Consecutive over-budget ticks (70ms < 180ms): tick 1 defers, tick 2 still runs BLE (no starvation!).
+    tx.tickCalls = 0;
+    cap.tickCostMs = 70;
+    ctrl.onMasterTick();
+    Test.assertEqual(tx.tickCalls, 0);
+    ctrl.onMasterTick();
+    Test.assertEqual(tx.tickCalls, 1);
+
+    // 3. Hard over-budget (200ms >= 180ms) keeps deferring, AND leaves _tickDeferred armed so
+    //    the very next 70ms tick runs BLE immediately!
+    tx.tickCalls = 0;
+    cap.tickCostMs = 200;
+    ctrl.onMasterTick();
+    ctrl.onMasterTick();
+    Test.assertEqual(tx.tickCalls, 0);
+    cap.tickCostMs = 70;
+    ctrl.onMasterTick();
+    Test.assertEqual(tx.tickCalls, 1);
+
+    // 4. Latched _refreshDue respects dim: latch on over-budget % 4 == 0 tick, then dim -> MUST NOT run refreshIfStale()!
+    var cView = new TestCountingStaleView(ctrl);
+    ctrl.testSetView(cView);
+    ctrl.applyHighPower(true);
+    cap.tickCostMs = 0;
+    // Advance until next tick will be % 4 == 0
+    for (var s = 0; s < 4; s++) {
+        cView.staleCalls = 0;
+        ctrl.onMasterTick();
+        if (cView.staleCalls > 0) {
+            break; // just ran % 4 == 0; next 3 are %4==1,2,3 and 4th is %4==0
+        }
+    }
+    ctrl.onMasterTick(); // %4 == 1
+    ctrl.onMasterTick(); // %4 == 2
+    ctrl.onMasterTick(); // %4 == 3
+    cView.staleCalls = 0;
+    cap.tickCostMs = 70;
+    ctrl.onMasterTick(); // %4 == 0 over-budget: latches _refreshDue = true, does NOT refresh yet
+    Test.assertEqual(cView.staleCalls, 0);
+    ctrl.applyHighPower(false); // dims before next tick!
+    cap.tickCostMs = 0;
+    ctrl.onMasterTick(); // clears _refreshDue without calling refreshIfStale() because !_highPower!
+    Test.assertEqual(cView.staleCalls, 0);
+    // Positive twin: while lit, latched _refreshDue DOES run on tick N+1
+    ctrl.applyHighPower(true);
+    ctrl.onMasterTick(); // %4 == 2
+    ctrl.onMasterTick(); // %4 == 3
+    cView.staleCalls = 0;
+    cap.tickCostMs = 70;
+    ctrl.onMasterTick(); // %4 == 0 over-budget: latches _refreshDue = true
+    Test.assertEqual(cView.staleCalls, 0);
+    cap.tickCostMs = 0;
+    ctrl.onMasterTick(); // %4 == 1 under-budget: executes latched _refreshDue!
+    Test.assertEqual(cView.staleCalls, 1);
+
+    // 5. Sticky 60s heartbeat retries on failed persistFgMeta() and succeeds once storage recovers.
+    cap.tickCostMs = 0;
+    ring.fgMetaWrites = 0;
+    ring.refuseFgMeta = true;
+    for (var i = 0; i < 245; i++) {
+        ctrl.onMasterTick();
+    }
+    Test.assertEqual(ring.fgMetaWrites, 0);
+    ring.refuseFgMeta = false;
+    ctrl.onMasterTick();
+    Test.assert(ring.fgMetaWrites >= 1);
+
+    ctrl.stop();
+    cap.testCallbacks().onComplete();
+    ctrl.onMasterTick();
+    Storage.clearValues();
+    logger.debug("Sticky event-loop pacing, tail-before-SLVS order, dim refresh guard & non-starvation verified");
     return true;
 }

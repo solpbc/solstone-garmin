@@ -27,14 +27,17 @@ class VoiceOggSplitter {
     private const CRC_POLY as Number = 0x04C11DB7;
     private const MAX_HEADER_BYTES as Number = 1024;
 
-    // Precomputed SHIFT[k] = x^(8 * 2^k) mod (x^32 + CRC_POLY) as signed 32-bit Numbers (k = 0..15).
-    // Covers every RFC 3533 Ogg page size (max 65,307 B -> max tail 65,285 B < 2^16).
-    private var _shift as Array<Number>;
+    // Precomputed base-16 GF(2) shifts: SHIFT16[15*g + (d - 1)] = x^(8 * d * 16^g) mod (x^32 + CRC_POLY)
+    // for g = 0..3, d = 1..15. Covers every RFC 3533 Ogg page size (< 65,536 B) in at most 4 GF(2) multiplies.
+    private var _shift16 as Array<Number>;
+    // 4-bit nibble CRC-32 table for CRC_POLY: T16[nib] = (nib * x^32) mod (x^32 + CRC_POLY).
+    private var _t16 as Array<Number>;
+    private var _mulBuf as Array<Number>;
 
     private var _state as OggState = OGG_HDR;
     private var _hdrBuf as ByteArray;
     private var _hdrPos as Number = 0;
-    private var _laceBuf as ByteArray? = null;
+    private var _laceBuf as ByteArray;
     private var _nseg as Number = 0;
     private var _lacePos as Number = 0;
     private var _payloadRem as Number = 0;
@@ -57,30 +60,44 @@ class VoiceOggSplitter {
 
     public function initialize() {
         _hdrBuf = new [27]b;
-        _shift = [
-            256,          // 0x00000100
-            65536,        // 0x00010000
-            79764919,     // 0x04C11DB7
-            1225615245,   // 0x490D678D
-            -391883259,   // 0xE8A45605
-            1975404215,   // 0x75BE46B7
-            -433943791,   // 0xE6228B11
-            1451220459,   // 0x567FDDEB
-            -1996611017,  // 0x88FE2237
-            243629681,    // 0x0E857E71
-            1879172134,   // 0x7001E426
-            123593394,    // 0x075DE2B2
-            -248873072,   // 0xF12A7F90
-            -256597567,   // 0xF0B4A1C1
-            1492413452,   // 0x58F46C0C
-            -1019651362   // 0xC3395ADE
+        _laceBuf = new [255]b;
+        _mulBuf = new Array<Number>[16];
+        _mulBuf[0] = 0;
+        _t16 = [
+            0,
+            79764919,
+            159529838,
+            222504665,
+            319059676,
+            398814059,
+            445009330,
+            507990021,
+            638119352,
+            583659535,
+            797628118,
+            726387553,
+            890018660,
+            835552979,
+            1015980042,
+            944750013
+        ] as Array<Number>;
+        _shift16 = [
+            256, 65536, 16777216, 79764919, -770063908, 30977159,
+            -596796745, 1225615245, 455609720, 1331128337, 1537334474, -234837402,
+            -2138005401, -106133522, 133620486, -391883259, 1975404215, -1942476632,
+            -433943791, -115702558, 491367847, 973513926, 1451220459, 847325915,
+            1156019568, 1783935518, -766284474, 1176860820, -892028714, 1018383345,
+            -1996611017, 243629681, 1094092448, 1879172134, 1191321466, 2129692925,
+            1898049928, 123593394, 557568533, -25847600, 1033399029, -1121590586,
+            -741377893, 1118841800, 1314600666, -248873072, -256597567, -1503482585,
+            1492413452, -2019393178, -1255248305, -761294051, -1019651362, 1294132833,
+            -1656460909, 705730549, 1463471671, -2031380489, 1073805808, 2014062607
         ] as Array<Number>;
     }
 
     public function reset() as Void {
         _state = OGG_HDR;
         _hdrPos = 0;
-        _laceBuf = null;
         _nseg = 0;
         _lacePos = 0;
         _payloadRem = 0;
@@ -155,9 +172,67 @@ class VoiceOggSplitter {
         var pos = 0;
         var len = chunk.size();
         var rotateReq = wantRotate;
+        var spanStart = -1;
+        var hasSpanGran = false;
+        var spanGran = 0l;
 
         while (pos < len) {
             if (_state == OGG_HDR) {
+                // Fast-path unmodified audio pages whose complete header and lacing table lie inside chunk.
+                // Never emit uncommitted partial header or lacing bytes across chunk boundaries.
+                if (_hdrPos == 0 && _hdrPagesDone >= 2 && !_rebasing && !rotateReq &&
+                    !_dropUntilNextPage && !_needEmitHeader && !_rotateAfterPage &&
+                    pos + 27 <= len &&
+                    (chunk[pos] & 0xFF) == 0x4F && (chunk[pos + 1] & 0xFF) == 0x67 &&
+                    (chunk[pos + 2] & 0xFF) == 0x67 && (chunk[pos + 3] & 0xFF) == 0x53 &&
+                    (chunk[pos + 4] & 0xFF) == 0x00) {
+                    var nsegFast = chunk[pos + 26] & 0xFF;
+                    if (pos + 27 + nsegFast <= len) {
+                        var granFast = readI64Le(chunk, pos + 6);
+                        _pageGran = granFast;
+                        var pRem = 0;
+                        var lOff = pos + 27;
+                        for (var j = 0; j < nsegFast; j++) {
+                            pRem += chunk[lOff + j] & 0xFF;
+                        }
+                        if (spanStart < 0) {
+                            spanStart = pos;
+                        }
+                        pos = lOff + nsegFast;
+                        if (pRem == 0) {
+                            if (granFast >= 0l) {
+                                spanGran = granFast;
+                                hasSpanGran = true;
+                            }
+                            continue;
+                        }
+                        var availFast = len - pos;
+                        var takeFast = (availFast < pRem) ? availFast : pRem;
+                        pos += takeFast;
+                        _payloadRem = pRem - takeFast;
+                        if (_payloadRem == 0) {
+                            if (granFast >= 0l) {
+                                spanGran = granFast;
+                                hasSpanGran = true;
+                            }
+                        } else {
+                            _state = OGG_BODY;
+                        }
+                        continue;
+                    }
+                }
+                if (spanStart >= 0 && pos > spanStart) {
+                    var flushSlice = (spanStart == 0 && pos == len) ? chunk : chunk.slice(spanStart, pos);
+                    if (!engine.emitAudioBytes(ring, flushSlice, now)) {
+                        return false;
+                    }
+                    if (hasSpanGran) {
+                        _lastGoodGran = spanGran;
+                        _segAudioGran = (spanGran >= _baseGran) ? (spanGran - _baseGran) : 0l;
+                        hasSpanGran = false;
+                    }
+                    spanStart = -1;
+                }
                 while (pos < len && _hdrPos < 27) {
                     var b = chunk[pos] & 0xFF;
                     if ((_hdrPos == 0 && b != 0x4F) ||
@@ -173,7 +248,6 @@ class VoiceOggSplitter {
                 }
                 if (_hdrPos == 27) {
                     _nseg = _hdrBuf[26] & 0xFF;
-                    _laceBuf = (_nseg > 0) ? (new [_nseg]b) : null;
                     _lacePos = 0;
                     _payloadRem = 0;
                     _state = OGG_LACE;
@@ -191,7 +265,7 @@ class VoiceOggSplitter {
                     }
                 }
             } else if (_state == OGG_LACE) {
-                var lace = _laceBuf as ByteArray;
+                var lace = _laceBuf;
                 while (pos < len && _lacePos < _nseg) {
                     var lb = chunk[pos] & 0xFF;
                     lace[_lacePos] = lb;
@@ -228,6 +302,22 @@ class VoiceOggSplitter {
                     }
                     continue;
                 }
+                if (_hdrPagesDone >= 2 && (!_rotateAfterPage || take < _payloadRem)) {
+                    if (spanStart < 0) {
+                        spanStart = pos;
+                    }
+                    pos += take;
+                    _payloadRem -= take;
+                    if (_payloadRem == 0) {
+                        if (_pageGran >= 0l) {
+                            spanGran = _pageGran;
+                            hasSpanGran = true;
+                        }
+                        _state = OGG_HDR;
+                        _hdrPos = 0;
+                    }
+                    continue;
+                }
                 var slice = (pos == 0 && take == len) ? chunk : chunk.slice(pos, pos + take);
                 pos += take;
                 _payloadRem -= take;
@@ -246,7 +336,7 @@ class VoiceOggSplitter {
                         _state = OGG_HDR;
                         _hdrPos = 0;
                     }
-                } else if (_rotateAfterPage && _payloadRem == 0) {
+                } else {
                     _segAudioGran = (_nextBaseGran >= _baseGran) ? (_nextBaseGran - _baseGran) : 0l;
                     if (!engine.emitFinalSegmentChunk(ring, slice, now)) {
                         return false;
@@ -255,22 +345,20 @@ class VoiceOggSplitter {
                     rotateReq = false;
                     _state = OGG_HDR;
                     _hdrPos = 0;
-                } else {
-                    if (!engine.emitAudioBytes(ring, slice, now)) {
-                        return false;
-                    }
-                    if (_payloadRem == 0) {
-                        if (_pageGran >= 0l) {
-                            _lastGoodGran = _pageGran;
-                            _segAudioGran = (_pageGran >= _baseGran) ? (_pageGran - _baseGran) : 0l;
-                        }
-                        _state = OGG_HDR;
-                        _hdrPos = 0;
-                    }
                 }
             } else {
                 var rem = (pos == 0) ? chunk : chunk.slice(pos, len);
                 return engine.emitAudioBytes(ring, rem, now);
+            }
+        }
+        if (spanStart >= 0 && pos > spanStart) {
+            var tailSlice = (spanStart == 0 && pos == len) ? chunk : chunk.slice(spanStart, pos);
+            if (!engine.emitAudioBytes(ring, tailSlice, now)) {
+                return false;
+            }
+            if (hasSpanGran) {
+                _lastGoodGran = spanGran;
+                _segAudioGran = (spanGran >= _baseGran) ? (spanGran - _baseGran) : 0l;
             }
         }
         return true;
@@ -367,7 +455,7 @@ class VoiceOggSplitter {
         // Clean EOS split check: require complete packet boundary (last lacing byte < 255) and valid granule
         var markEos = false;
         if (wantRotate && !_rotateAfterPage && _headerReady && ((htype & 0x04) == 0) && gran >= 0l && _nseg > 0) {
-            var lastLace = ((_laceBuf as ByteArray)[_nseg - 1]) & 0xFF;
+            var lastLace = (_laceBuf[_nseg - 1]) & 0xFF;
             if (lastLace < 255) {
                 markEos = true;
                 _rotateAfterPage = true;
@@ -434,9 +522,8 @@ class VoiceOggSplitter {
 
     private function combineHeaderAndLace() as ByteArray {
         var out = _hdrBuf.slice(0, 27);
-        var lace = _laceBuf;
-        if (_nseg > 0 && lace != null) {
-            out.addAll(lace);
+        if (_nseg > 0) {
+            out.addAll(_laceBuf.slice(0, _nseg));
         }
         return out;
     }
@@ -450,25 +537,39 @@ class VoiceOggSplitter {
         newSeq as Number,
         totalPageLen as Number
     ) as Void {
-        var orig = hdr.slice(5, 22);
         var origCrc = readU32Le(hdr, 22);
+        var t16 = _t16;
 
-        hdr[5] = newHtype & 0xFF;
-        writeI64Le(hdr, 6, newGran);
-        writeU32Le(hdr, 18, newSeq);
+        // Byte 5: header_type
+        var nb = newHtype & 0xFF;
+        var xb = (hdr[5] ^ nb) & 0xFF;
+        hdr[5] = nb;
+        var dCrc = t16[(xb >> 4) & 0x0F];
+        dCrc = (dCrc << 4) ^ t16[((dCrc >> 28) ^ xb) & 0x0F];
 
-        var dCrc = 0;
-        for (var i = 0; i < 17; i++) {
-            var xb = (orig[i] ^ hdr[5 + i]) & 0xFF;
-            dCrc = dCrc ^ (xb << 24);
-            for (var bit = 0; bit < 8; bit++) {
-                var neg = (dCrc < 0);
-                dCrc = dCrc << 1;
-                if (neg) {
-                    dCrc = dCrc ^ CRC_POLY;
-                }
-            }
+        // Bytes 6..13: granule_position (int64 LE)
+        for (var i = 0; i < 8; i++) {
+            nb = ((newGran >> (i * 8)) & 0xFFl).toNumber();
+            xb = (hdr[6 + i] ^ nb) & 0xFF;
+            hdr[6 + i] = nb;
+            dCrc = (dCrc << 4) ^ t16[((dCrc >> 28) ^ (xb >> 4)) & 0x0F];
+            dCrc = (dCrc << 4) ^ t16[((dCrc >> 28) ^ xb) & 0x0F];
         }
+
+        // Bytes 14..17: bitstream_serial_number (never changes -> 4 zero delta bytes = 8 zero nibbles)
+        for (var z = 0; z < 8; z++) {
+            dCrc = (dCrc << 4) ^ t16[(dCrc >> 28) & 0x0F];
+        }
+
+        // Bytes 18..21: page_sequence_number (uint32 LE)
+        for (var j = 0; j < 4; j++) {
+            nb = (newSeq >> (j * 8)) & 0xFF;
+            xb = (hdr[18 + j] ^ nb) & 0xFF;
+            hdr[18 + j] = nb;
+            dCrc = (dCrc << 4) ^ t16[((dCrc >> 28) ^ (xb >> 4)) & 0x0F];
+            dCrc = (dCrc << 4) ^ t16[((dCrc >> 28) ^ xb) & 0x0F];
+        }
+
         dCrc = crcAdvanceZeros(dCrc, totalPageLen - 22);
         writeU32Le(hdr, 22, origCrc ^ dCrc);
     }
@@ -476,29 +577,48 @@ class VoiceOggSplitter {
     private function crcAdvanceZeros(crc as Number, nbytes as Number) as Number {
         var res = crc;
         var n = nbytes;
-        var k = 0;
-        while (n > 0 && k < 16) {
-            if ((n & 1) != 0) {
-                res = gf2MulMod(res, _shift[k]);
+        var off = 0;
+        var s16 = _shift16;
+        while (n > 0 && off < 60) {
+            var d = n & 0x0F;
+            if (d != 0) {
+                res = gf2MulMod(res, s16[off + d - 1]);
             }
-            n = n >> 1;
-            k++;
+            n = n >> 4;
+            off += 15;
         }
         return res;
     }
 
     private function gf2MulMod(a as Number, b as Number) as Number {
-        var res = 0;
-        var cur = a;
-        for (var i = 0; i < 32; i++) {
-            if (((b >> i) & 1) != 0) {
-                res = res ^ cur;
-            }
-            var neg = (cur < 0);
-            cur = cur << 1;
-            if (neg) {
-                cur = cur ^ CRC_POLY;
-            }
+        var a2 = (a << 1) ^ ((a < 0) ? CRC_POLY : 0);
+        var a4 = (a2 << 1) ^ ((a2 < 0) ? CRC_POLY : 0);
+        var a8 = (a4 << 1) ^ ((a4 < 0) ? CRC_POLY : 0);
+        var a3 = a2 ^ a;
+        var a5 = a4 ^ a;
+        var a6 = a4 ^ a2;
+        var a7 = a6 ^ a;
+        var m = _mulBuf;
+        m[1] = a;
+        m[2] = a2;
+        m[3] = a3;
+        m[4] = a4;
+        m[5] = a5;
+        m[6] = a6;
+        m[7] = a7;
+        m[8] = a8;
+        m[9] = a8 ^ a;
+        m[10] = a8 ^ a2;
+        m[11] = a8 ^ a3;
+        m[12] = a8 ^ a4;
+        m[13] = a8 ^ a5;
+        m[14] = a8 ^ a6;
+        m[15] = a8 ^ a7;
+
+        var t16 = _t16;
+        var res = m[(b >> 28) & 0x0F];
+        for (var s = 24; s >= 0; s -= 4) {
+            res = (res << 4) ^ t16[(res >> 28) & 0x0F] ^ m[(b >> s) & 0x0F];
         }
         return res;
     }
@@ -523,11 +643,5 @@ class VoiceOggSplitter {
             v = (v << 8) | ((buf[off + i] & 0xFF).toLong());
         }
         return v;
-    }
-
-    private function writeI64Le(buf as ByteArray, off as Number, val as Long) as Void {
-        for (var i = 0; i < 8; i++) {
-            buf[off + i] = ((val >> (i * 8)) & 0xFFl).toNumber();
-        }
     }
 }

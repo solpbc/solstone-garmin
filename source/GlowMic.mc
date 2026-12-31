@@ -14,6 +14,8 @@ class GlowMicQueue {
     private var _chunks as Array<ByteArray?>;
     private var _read as Number = 0;
     private var _write as Number = 0;
+    private var _armed as Boolean = false;
+    private var _takingData as Boolean = false;
     public var dropped as Boolean = false;
     public var done as Boolean = false;
     public var failed as Boolean = false;
@@ -22,7 +24,43 @@ class GlowMicQueue {
         _chunks = new Array<ByteArray?>[CAP];
     }
 
+    public function arm() as Void {
+        clear();
+        _armed = true;
+        _takingData = true;
+    }
+
+    // Drop any queued audio chunks and stop retaining new onData payloads while STOPPING waits for onComplete().
+    public function clearData() as Void {
+        _takingData = false;
+        for (var i = 0; i < CAP; i++) {
+            _chunks[i] = null;
+        }
+        _read = 0;
+        _write = 0;
+    }
+
+    public function disarmAndClear() as Void {
+        _armed = false;
+        _takingData = false;
+        clear();
+    }
+
+    private function clear() as Void {
+        for (var i = 0; i < CAP; i++) {
+            _chunks[i] = null;
+        }
+        _read = 0;
+        _write = 0;
+        dropped = false;
+        done = false;
+        failed = false;
+    }
+
     public function onData(data as ByteArray) as Void {
+        if (!_takingData) {
+            return;
+        }
         var next = (_write + 1) % CAP;
         if (dropped || next == _read) {
             dropped = true;
@@ -32,8 +70,28 @@ class GlowMicQueue {
         _write = next;
     }
 
-    public function onComplete() as Void { done = true; }
-    public function onError(error as Capture.Error) as Void { failed = true; }
+    (:debug)
+    public function testHeldChunks() as Number {
+        var n = 0;
+        for (var i = 0; i < CAP; i++) {
+            if (_chunks[i] != null) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    public function onComplete() as Void {
+        if (_armed) {
+            done = true;
+        }
+    }
+
+    public function onError(error as Capture.Error) as Void {
+        if (_armed) {
+            failed = true;
+        }
+    }
 
     public function isEmpty() as Boolean { return _read == _write; }
 
@@ -113,6 +171,7 @@ class GlowMic {
 
     // The microphone
     private var _queue as GlowMicQueue;
+    private var _initialized as Boolean = false;
     private var _hardware as Hardware = OFF;
     private var _sinceMs as Number = 0;           // when it got there
     private var _tickMs as Number = 0;
@@ -149,7 +208,9 @@ class GlowMic {
     protected function zoneMin() as Number { return System.getClockTime().timeZoneOffset / 60; }
     protected function bytesPerSec() as Number { return 3600; }
 
-    protected function startCapture(queue as GlowMicQueue) as Void {
+    protected function captureState() as Number { return Capture.getState(); }
+
+    protected function initCapture(queue as GlowMicQueue) as Void {
         var filters = [] as Array<Capture.Filter>;
         var supported = Capture.getSupportedFilters();
         if (supported.indexOf(Capture.FILTER_NREC) >= 0) {
@@ -166,17 +227,23 @@ class GlowMic {
             :windowFilledBehavior => Capture.WINDOW_FILLED_CONTINUE,
             :filters => filters
         });
+    }
+
+    protected function doStartCapture() as Void {
         Capture.start();
     }
 
     // False when it wasn't running.
     protected function stopCapture() as Boolean {
-        if (Capture.getState() != Capture.CAPTURE_CAPTURING) {
+        if (captureState() != Capture.CAPTURE_CAPTURING) {
             return false;
         }
         Capture.stop();
         return true;
     }
+
+    // The ordinary recorder took over Audio.Capture, so glow must initialize again on its next start.
+    public function forgetSetup() as Void { _initialized = false; }
 
     // ---- what the page asks for ----
 
@@ -334,8 +401,13 @@ class GlowMic {
                 watch(now, late);
             }
         } else if (_hardware == STOPPING) {
-            if (_queue.done || _queue.failed || now - _sinceMs >= STOP_MS) {
+            var timedOut = now - _sinceMs >= STOP_MS;
+            if (_queue.done || _queue.failed || timedOut) {
+                if (timedOut || _queue.failed) {
+                    _initialized = false;
+                }
                 closeVoice();
+                _queue.disarmAndClear();
                 if (!_open) {
                     endWindow(false);
                 }
@@ -367,8 +439,7 @@ class GlowMic {
     }
 
     private function start() as Void {
-        _recorder.forgetSetup();
-        _queue = new GlowMicQueue();
+        _queue.arm();
         _ogg.reset();
         _leaving = false;
         _heard = false;
@@ -377,8 +448,15 @@ class GlowMic {
         _wasCut = false;
         _cutWanted = false;
         try {
-            startCapture(_queue);
+            if (!_initialized || captureState() == Capture.CAPTURE_UNINITIALIZED) {
+                _recorder.forgetSetup();
+                initCapture(_queue);
+                _initialized = true;
+            }
+            doStartCapture();
         } catch (_) {
+            _initialized = false;
+            _queue.disarmAndClear();
             _failed = true;
             _want = false;
             turn(RESTING, nowMs());
@@ -535,6 +613,7 @@ class GlowMic {
             _whole = false;
         }
         _taking = false;
+        _queue.clearData();
         if (_clip) {
             _clip = false;
             if (_wasCut || _askedMs - _clipMs >= LEAST_VOICE_MS || !_store.dropClip()) {

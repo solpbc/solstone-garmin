@@ -78,13 +78,26 @@ class GlowPage extends WatchUi.View {
     private var _lines as Array<String>;         // the rows of this page, broken to fit their boxes
     private var _mark as Number?;                // the row the keys are on, or MARK_RETURN
     private var _note as String?;                // just taken
+    private var _noteFitSrc as String?;          // cached fitted text for _note
+    private var _noteFit as String?;
 
     private var _words as Array<String>;
+    private var _wordFit as Array<Number>;       // 0 unknown, 1 fits, -1 too wide
     private var _scene as String;
     private var _paper as Graphics.BitmapType?;
     private var _night as Graphics.BitmapType?;
     private var _loads as Number = 0;            // of the two pictures, dealt with; the microphone starts after both
-    private var _cores as Array<Array<Number>>;
+    private var _boxes as Array<Array<Number>>;  // precomputed 4 button rects
+    private var _coreCount as Number = 0;
+    private var _coreX as Array<Number>;
+    private var _coreY as Array<Number>;
+    private var _coreC2 as Array<Number>;
+    private var _coreC3 as Array<Number>;
+    private var _corePeriod as Array<Number>;
+    private var _coreColPaper as Array<Number>;
+    private var _coreColNight as Array<Number>;
+    private var _coreBox as Array<Number>;       // 0..3 if wholly inside box[i] incl. rounded corners, else -1
+    private var _side as Number = 0;
     private var _strings as Dictionary<ResourceId, String>;
     private var _w as Number;
     private var _h as Number;
@@ -99,6 +112,12 @@ class GlowPage extends WatchUi.View {
     private var _ringY as Number = 0;
     private var _noteAt as Number = 0;
     private var _wordsAt as Number = -1;         // -1 before the first sound
+    private var _drawnValid as Boolean = false;
+    private var _drawnShows as Shows = SHOWS_NOTES;
+    private var _drawnRing as Boolean = false;
+    private var _drawnNote as String?;
+    private var _drawnWordKey as Number = -1;
+    private var _drawnRadii as Array<Number>;
 
     private var _drawnMs as Number = 0;          // first
     private var _touchMs as Number = 0;
@@ -114,10 +133,17 @@ class GlowPage extends WatchUi.View {
         _mic = ctrl.glowMic();
         _scene = scene;
         _strings = {} as Dictionary<ResourceId, String>;
-        var settings = System.getDeviceSettings();
-        _w = settings.screenWidth;
-        _h = settings.screenHeight;
+        _w = Face.screenWidth();
+        _h = Face.screenHeight();
+        _side = (_w > _h) ? _w : _h;
         _mip = Face.isMip();
+        var bw = _w * ((_w == _h) ? 43 : 45) / 100;
+        var bh = _h * 20 / 100;
+        var gap = _w * 3 / 100;
+        _boxes = new Array<Array<Number>>[PER_PAGE];
+        for (var bi = 0; bi < PER_PAGE; bi++) {
+            _boxes[bi] = [_w / 2 + ((bi % 2 == 0) ? -bw - gap / 2 : gap / 2), _h / 2 + ((bi < 2) ? -bh - gap / 2 : gap / 2), bw, bh] as Array<Number>;
+        }
         var kept = ctrl.glowKept();
         var words = kept.words();
         _recent = kept.recent();
@@ -126,11 +152,41 @@ class GlowPage extends WatchUi.View {
         _lines = [] as Array<String>;
         _cards = [] as Array<ResourceId>;
         _words = [] as Array<String>;
+        _wordFit = new Array<Number>[words.size()];
         for (var i = 0; i < words.size(); i++) {
             _words.add((words[i] as GlowRaw)[0] as String);
+            _wordFit[i] = 0;
         }
-        var cores = WatchUi.loadResource(Rez.JsonData.GlowCores) as Dictionary<String, Array<Array<Number>>>;
-        _cores = cores[isGarden() ? "garden" : "stars"] as Array<Array<Number>>;
+        var coresMap = WatchUi.loadResource(Rez.JsonData.GlowCores) as Dictionary<String, Array<Array<Number>>>;
+        var rawCores = coresMap[isGarden() ? "garden" : "stars"] as Array<Array<Number>>;
+        _coreCount = rawCores.size();
+        _coreX = new Array<Number>[_coreCount];
+        _coreY = new Array<Number>[_coreCount];
+        _coreC2 = new Array<Number>[_coreCount];
+        _coreC3 = new Array<Number>[_coreCount];
+        _corePeriod = new Array<Number>[_coreCount];
+        _coreColPaper = new Array<Number>[_coreCount];
+        _coreColNight = new Array<Number>[_coreCount];
+        _coreBox = new Array<Number>[_coreCount];
+        _drawnRadii = new Array<Number>[_coreCount];
+        var ox = (_w - _side) / 2;
+        var oy = (_h - _side) / 2;
+        var mipPad = _mip ? 0 : 1;
+        for (var ci = 0; ci < _coreCount; ci++) {
+            var c = rawCores[ci];
+            var cx = ox + c[0] * _side / 3200;
+            var cy = oy + c[1] * _side / 3200;
+            var rMax = c[3] * _side / 3200 + mipPad;
+            _coreX[ci] = cx;
+            _coreY[ci] = cy;
+            _coreC2[ci] = c[2];
+            _coreC3[ci] = c[3];
+            _corePeriod[ci] = 7000 + 900 * (ci % 5);
+            _coreColPaper[ci] = c[4];
+            _coreColNight[ci] = c[5];
+            _coreBox[ci] = coveringBox(cx, cy, rMax + 1);
+            _drawnRadii[ci] = -1;
+        }
         _touchMs = nowMs();
         _litMs = _touchMs - WAKE_MS;
         _dim = !isLit();
@@ -154,6 +210,7 @@ class GlowPage extends WatchUi.View {
         return !(System has :getDisplayMode) || System.getDisplayMode() == System.DISPLAY_MODE_HIGH_POWER;
     }
     protected function pop(slide as WatchUi.SlideType) as Void { WatchUi.popView(slide); }
+    protected function requestRedraw() as Void { WatchUi.requestUpdate(); }
 
     // ---- what it shows ----
 
@@ -161,12 +218,23 @@ class GlowPage extends WatchUi.View {
     public function isReturning() as Boolean { return _returning; }
     public function isClosing() as Boolean { return _closing; }
     public function noVoice() as NoVoice { return _why; }
-    public function isMoving() as Boolean { return _timer != null; }
+    public function isMoving() as Boolean { return _period > 0; }
     public function holdsPictures() as Boolean { return _paper != null || _night != null; }
     public function firstRow() as Number { return _first; }
     public function rows() as Array<GlowRow> { return _rows; }
     public function mark() as Number? { return _mark; }
     public function taken() as String? { return _note; }
+
+    (:debug)
+    public function testPeriod() as Number { return _period; }
+    (:debug)
+    public function testTimerNull() as Boolean { return _timer == null; }
+    (:debug)
+    public function testCoreBox(i as Number) as Number { return _coreBox[i]; }
+    (:debug)
+    public function testDrawnRadius(i as Number) as Number { return _drawnRadii[i]; }
+    (:debug)
+    public function testDrawnWordKey() as Number { return _drawnWordKey; }
 
     private function isGarden() as Boolean { return _scene.equals("garden"); }
     private function wantsVoice() as Boolean { return _shows == SHOWS_VOICE || _returning; }
@@ -235,10 +303,41 @@ class GlowPage extends WatchUi.View {
 
     // [x, y, width, height] of one of the four places for a choice.
     private function box(i as Number) as Array<Number> {
-        var bw = _w * ((_w == _h) ? 43 : 45) / 100;
-        var bh = _h * 20 / 100;
-        var gap = _w * 3 / 100;
-        return [_w / 2 + ((i % 2 == 0) ? -bw - gap / 2 : gap / 2), _h / 2 + ((i < 2) ? -bh - gap / 2 : gap / 2), bw, bh];
+        return _boxes[i];
+    }
+
+    // Returns 0..3 iff the entire circle (x, y, pad) lies strictly inside _boxes[i] including its bh/3 rounded corners.
+    private function coveringBox(x as Number, y as Number, pad as Number) as Number {
+        for (var i = 0; i < PER_PAGE; i++) {
+            var b = _boxes[i];
+            var bx = b[0];
+            var by = b[1];
+            var bw = b[2];
+            var bh = b[3];
+            if (x - pad < bx || x + pad > bx + bw || y - pad < by || y + pad > by + bh) {
+                continue;
+            }
+            var cr = bh / 3;
+            var inLeft = x < bx + cr;
+            var inRight = x > bx + bw - cr;
+            var inTop = y < by + cr;
+            var inBot = y > by + bh - cr;
+            if ((inLeft || inRight) && (inTop || inBot)) {
+                if (cr <= pad) {
+                    continue;
+                }
+                var cx = inLeft ? (bx + cr) : (bx + bw - cr);
+                var cy = inTop ? (by + cr) : (by + bh - cr);
+                var dx = x - cx;
+                var dy = y - cy;
+                var lim = cr - pad;
+                if (dx * dx + dy * dy > lim * lim) {
+                    continue;
+                }
+            }
+            return i;
+        }
+        return -1;
     }
 
     // ---- what the owner does ----
@@ -264,7 +363,7 @@ class GlowPage extends WatchUi.View {
         _ringX = x;
         _ringY = y;
         pace();
-        WatchUi.requestUpdate();
+        requestRedraw();
         if (!counts) {
             return;
         }
@@ -394,7 +493,7 @@ class GlowPage extends WatchUi.View {
             _mark = null;
             _note = null;
             goTo(_first + by);
-            WatchUi.requestUpdate();
+            requestRedraw();
         }
     }
 
@@ -462,7 +561,7 @@ class GlowPage extends WatchUi.View {
         } else if (_shows == SHOWS_NOTES && (key == WatchUi.KEY_DOWN || key == WatchUi.KEY_UP)) {
             moveMark((key == WatchUi.KEY_DOWN) ? 1 : -1);
         }
-        WatchUi.requestUpdate();
+        requestRedraw();
     }
 
     // Up a level in the lists, and from the recent notes to the four. Anywhere else it closes.
@@ -526,17 +625,17 @@ class GlowPage extends WatchUi.View {
         if (_why == NO_VOICE_MIC) {
             if (now - _whyMs >= WHY_MS) {
                 _why = HAS_VOICE; // the next try may work
-                WatchUi.requestUpdate();
+                requestRedraw();
             }
         } else if (_why == NO_VOICE_JOURNAL || _why == NO_VOICE_ROOM) {
             var no = _ctrl.glowNoVoice();
             if (no != _why && no != NO_ROOM) {
                 _why = no;
-                WatchUi.requestUpdate();
+                requestRedraw();
             }
         }
         if (_dim && wantsVoice() && dimMinute() != _dimMinute) {
-            WatchUi.requestUpdate();
+            requestRedraw();
         }
     }
 
@@ -578,7 +677,7 @@ class GlowPage extends WatchUi.View {
             return;
         }
         pace();
-        WatchUi.requestUpdate();
+        requestRedraw();
     }
 
     public function onPowerChanged(high as Boolean) as Void {
@@ -587,16 +686,25 @@ class GlowPage extends WatchUi.View {
         }
         _dim = !high;
         _pressedDim = false;
+        if (high) {
+            _drawnValid = false;
+        }
         pace();
-        WatchUi.requestUpdate();
+        requestRedraw();
     }
 
     // Runs the timer only while something should move, and as slowly as that allows.
     private function pace() as Void {
         var period = 0;
         if (!_closing && !_hidden && !_dim) {
-            if (_clock - _ringAt < RING_MS || _note != null) {
+            if (_clock - _ringAt < RING_MS) {
                 period = FAST_MS;
+            } else if (_note != null) {
+                var rem = NOTE_MS - (_clock - _noteAt);
+                if (rem < FAST_MS) {
+                    rem = FAST_MS;
+                }
+                period = (rem < SLOW_MS) ? rem : SLOW_MS;
             } else if ((_shows == SHOWS_VOICE || _shows == SHOWS_NOTES)
                     && ((System has :getDisplayMode) || nowMs() - _touchMs < IDLE_MS)) {
                 period = SLOW_MS;
@@ -608,14 +716,17 @@ class GlowPage extends WatchUi.View {
         var timer = _timer;
         if (timer != null) {
             timer.stop();
-            _timer = null;
         }
         _period = period;
         if (period > 0) {
-            timer = new Timer.Timer();
+            if (timer == null) {
+                timer = new Timer.Timer();
+                _timer = timer;
+            }
             timer.start(method(:beat), period, true);
-            _timer = timer;
             _beatMs = nowMs();
+        } else {
+            _timer = null;
         }
     }
 
@@ -629,19 +740,88 @@ class GlowPage extends WatchUi.View {
         _clock += (ms > 2 * _period) ? 2 * _period : ms;
         if (_note != null && _clock - _noteAt >= NOTE_MS) {
             _note = null;
+            _noteFit = null;
+            _noteFitSrc = null;
         }
-        WatchUi.requestUpdate();
+        if (isBeatDirty()) {
+            requestRedraw();
+        }
         pace();
+    }
+
+    private function coreRadius(i as Number) as Number {
+        var period = _corePeriod[i];
+        var at = (_clock + i * 1300) % period * 2;
+        if (at > period) {
+            at = 2 * period - at;
+        }
+        var c2 = _coreC2[i];
+        return (c2 + (_coreC3[i] - c2) * at / period) * _side / 3200 + (_mip ? 0 : 1);
+    }
+
+    private function voiceWordKey() as Number {
+        var ms = _clock - _wordsAt - WORD_MS / 4;
+        var wn = _words.size();
+        if (wn == 0 || ms < 0 || ms % WORD_MS >= WORD_LIVES_MS) {
+            return -1;
+        }
+        var idx = (ms / WORD_MS) % wn;
+        if (_wordFit[idx] == -1) {
+            return -1;
+        }
+        var age = ms % WORD_MS;
+        var a = _mip ? 100 : ((age < 1200) ? 30 + age * 70 / 1200 : ((age > WORD_LIVES_MS - 1600) ? 30 + (WORD_LIVES_MS - age) * 70 / 1600 : 100));
+        return (idx << 8) | a;
+    }
+
+    private function isBeatDirty() as Boolean {
+        if (!_drawnValid || _drawnShows != _shows) {
+            return true;
+        }
+        if (_drawnRing || (_clock - _ringAt) < RING_MS) {
+            return true;
+        }
+        if (_drawnNote != _note) {
+            return true;
+        }
+        var plain = _shows == SHOWS_GUIDE || _shows == SHOWS_NO_ROOM;
+        if (plain) {
+            return false;
+        }
+        var paper = _shows == SHOWS_VOICE;
+        if (paper && _mic.voice() == GlowMic.VOICE_ON) {
+            if (voiceWordKey() != _drawnWordKey) {
+                return true;
+            }
+        }
+        var skip = paper ? null : starByWords();
+        var hideInBox = !paper && _note == null;
+        var lineCount = _lines.size();
+        for (var i = 0; i < _coreCount; i++) {
+            var r = -1;
+            if (i != skip) {
+                var bIdx = _coreBox[i];
+                if (!hideInBox || bIdx < 0 || bIdx >= lineCount) {
+                    r = coreRadius(i);
+                }
+            }
+            if (r != _drawnRadii[i]) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public function onShow() as Void {
         _hidden = false;
+        _drawnValid = false;
         pace();
     }
 
     // Also when a notification lies on top, and then everything stays.
     public function onHide() as Void {
         _hidden = true;
+        _drawnValid = false;
         pace();
         if (_closing) {
             _paper = null;
@@ -672,9 +852,11 @@ class GlowPage extends WatchUi.View {
         _voiceDrawn = voice; // in the dark too, or every tick would ask for it again
         _dimMinute = dimMinute();
         if (System has :getDisplayMode && System.getDisplayMode() == System.DISPLAY_MODE_OFF) {
+            _drawnValid = false;
             return;
         }
         if (!isLit()) {
+            _drawnValid = false;
             drawDim(dc, voice);
         } else {
             draw(dc, voice);
@@ -724,6 +906,7 @@ class GlowPage extends WatchUi.View {
         }
         drawRing(dc, paper);
         dc.setPenWidth(1);
+        _drawnWordKey = -1;
         if (paper) {
             if (voice == GlowMic.VOICE_ON) {
                 drawWord(dc);
@@ -744,25 +927,33 @@ class GlowPage extends WatchUi.View {
         } else {
             drawNotes(dc);
         }
+        _drawnShows = _shows;
+        _drawnRing = (_clock - _ringAt) < RING_MS;
+        _drawnNote = _note;
+        _drawnValid = true;
     }
 
-    // [x, y, smallest radius, largest, colour on paper, on night], in 3200ths of the screen's longer side.
+    // [x, y, smallest radius, largest, colour on paper, on night], precomputed in initialize().
     private function drawCores(dc as Graphics.Dc, paper as Boolean) as Void {
-        var side = (_w > _h) ? _w : _h;
         var skip = paper ? null : starByWords();
-        for (var i = 0; i < _cores.size(); i++) {
+        var hideInBox = !paper && _note == null;
+        var lineCount = _lines.size();
+        for (var i = 0; i < _coreCount; i++) {
             if (i == skip) {
+                _drawnRadii[i] = -1;
                 continue;
             }
-            var c = _cores[i];
-            var period = 7000 + 900 * (i % 5);
-            var at = (_clock + i * 1300) % period * 2;
-            if (at > period) {
-                at = 2 * period - at;
+            if (hideInBox) {
+                var bIdx = _coreBox[i];
+                if (bIdx >= 0 && bIdx < lineCount) {
+                    _drawnRadii[i] = -1;
+                    continue;
+                }
             }
-            dc.setColor(paper ? c[4] : c[5], Graphics.COLOR_TRANSPARENT);
-            dc.fillCircle((_w - side) / 2 + c[0] * side / 3200, (_h - side) / 2 + c[1] * side / 3200,
-                (c[2] + (c[3] - c[2]) * at / period) * side / 3200 + (_mip ? 0 : 1));
+            var r = coreRadius(i);
+            _drawnRadii[i] = r;
+            dc.setColor(paper ? _coreColPaper[i] : _coreColNight[i], Graphics.COLOR_TRANSPARENT);
+            dc.fillCircle(_coreX[i], _coreY[i], r);
         }
     }
 
@@ -799,11 +990,18 @@ class GlowPage extends WatchUi.View {
     // One of the owner's words at a time. Ink comes and goes through a warm tan, because white would show on the stars.
     private function drawWord(dc as Graphics.Dc) as Void {
         var ms = _clock - _wordsAt - WORD_MS / 4;
-        if (_words.size() == 0 || ms < 0 || ms % WORD_MS >= WORD_LIVES_MS) {
+        var wn = _words.size();
+        if (wn == 0 || ms < 0 || ms % WORD_MS >= WORD_LIVES_MS) {
             return;
         }
-        var word = _words[ms / WORD_MS % _words.size()];
-        if (dc.getTextWidthInPixels(word, Graphics.FONT_SMALL) > _w * 6 / 10) {
+        var idx = (ms / WORD_MS) % wn;
+        var word = _words[idx];
+        var wf = _wordFit[idx];
+        if (wf == 0) {
+            wf = (dc.getTextWidthInPixels(word, Graphics.FONT_SMALL) <= _w * 6 / 10) ? 1 : -1;
+            _wordFit[idx] = wf;
+        }
+        if (wf < 0) {
             return;
         }
         var age = ms % WORD_MS;
@@ -811,8 +1009,9 @@ class GlowPage extends WatchUi.View {
         var b = 100 - a;
         var color = _mip ? 0x000000 : ((0x38 * a + 0xE6 * b) / 100 << 16) | ((0x2E * a + 0xC8 * b) / 100 << 8) | ((0x26 * a + 0x9C * b) / 100);
         var spots = isGarden() ? GARDEN_SPOTS : STARS_SPOTS;
-        var spot = spots[ms / WORD_MS % spots.size()];
+        var spot = spots[(ms / WORD_MS) % spots.size()];
         onPicture(dc, _w * spot[0] / 100, _h * spot[1] / 100, Graphics.FONT_SMALL, word, color, true);
+        _drawnWordKey = (idx << 8) | (_mip ? 100 : a);
     }
 
     // Nothing but text, in the middle between two heights, each line as wide as the screen is there.
@@ -878,8 +1077,12 @@ class GlowPage extends WatchUi.View {
     private function drawNotes(dc as Graphics.Dc) as Void {
         var note = _note;
         if (note != null) {
-            var fit = Graphics.fitTextToArea(note, Graphics.FONT_SMALL, _w * 74 / 100, 4 * dc.getFontHeight(Graphics.FONT_SMALL) - 1, true); // three lines
-            onPicture(dc, _w / 2, _h * 40 / 100, Graphics.FONT_SMALL, (fit != null) ? fit : note, ink(false), false);
+            if (_noteFitSrc != note) {
+                var fit = Graphics.fitTextToArea(note, Graphics.FONT_SMALL, _w * 74 / 100, 4 * dc.getFontHeight(Graphics.FONT_SMALL) - 1, true); // three lines
+                _noteFit = (fit != null) ? fit : note;
+                _noteFitSrc = note;
+            }
+            onPicture(dc, _w / 2, _h * 40 / 100, Graphics.FONT_SMALL, _noteFit as String, ink(false), false);
             return;
         }
         var four = isTheFour();

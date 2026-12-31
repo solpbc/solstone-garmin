@@ -16,6 +16,9 @@ import Toybox.WatchUi;
 // session end-reason persistence, and read-only view state seam.
 class VoiceController {
     private const COMPANION_LINK_URL as String = "https://go.solstone.app/garmin";
+    private const LINK_CACHE_MS as Number = 1000;
+    private const TICK_BUDGET_MS as Number = 60;
+    private const TICK_HARD_MS as Number = 180;
 
     private var _launchBlockReason as Number;
     private var _ring as VoiceStorageRing;
@@ -50,6 +53,14 @@ class VoiceController {
     private var _statusEncOpts as { :offset as Number, :endianness as Lang.Endian };
     private var _sessionMetaDirty as Boolean = false;
     private var _fgMetaDirty as Boolean = false;
+    private var _linkCached as Boolean = false;
+    private var _linkCachedSeen as Boolean = false;
+    private var _linkCachedMs as Number = 0;
+    private var _flushPending as Boolean = false;
+    private var _sealPersistDue as Boolean = false;
+    private var _hbDue as Boolean = false;
+    private var _refreshDue as Boolean = false;
+    private var _tickDeferred as Boolean = false;
 
     public function initialize(launchBlockReason as Number) {
         _launchBlockReason = launchBlockReason;
@@ -97,6 +108,36 @@ class VoiceController {
         return [view, new VoiceInputDelegate(self, view)];
     }
 
+    // Overridden in unit tests for deterministic tick-budget and cache tests without wall-clock spinning.
+    protected function timerMs() as Number { return System.getTimer(); }
+    protected function readPhoneConnected() as Boolean { return System.getDeviceSettings().phoneConnected; }
+
+    public function cachedPhoneConnected() as Boolean {
+        var now = timerMs();
+        if (!_linkCachedSeen || (now - _linkCachedMs) >= LINK_CACHE_MS || (now - _linkCachedMs) < 0) {
+            _linkCached = readPhoneConnected();
+            _linkCachedMs = now;
+            _linkCachedSeen = true;
+        }
+        return _linkCached;
+    }
+
+    public function effectiveLastEnd() as Number {
+        return (_glowEnd == VoiceProto.END_NONE) ? _lastEndReason : (_glow.isOwing() ? VoiceProto.END_STORAGE_FULL : _glowEnd);
+    }
+
+    public function sessionStartEpoch() as Number {
+        return (_sessionStartEpoch > 0 && _capture.isRecording()) ? _sessionStartEpoch : 0;
+    }
+
+    public function lastPhoneAckEpoch() as Number { return _lastPhoneAckEpoch; }
+    public function tzLatRaw() as Number { return _tzLat100; }
+    public function tzLonRaw() as Number { return _tzLon100; }
+    public function isGlowHeld() as Boolean { return _glow.isReady() && _glow.isWaiting(); }
+    public function isGlowEnded() as Boolean {
+        return _glowEnd != VoiceProto.END_NONE && _mic.isWhole() && !_mic.isBusy() && !_glow.isOwing();
+    }
+
     // Single read-only view snapshot for WatchUi layer (never exposes Capture, Storage, or Communications)
     public function getSnapshot() as VoiceSnapshot {
         var pending = _ring.pendingCount();
@@ -108,13 +149,13 @@ class VoiceController {
         return new VoiceSnapshot(
             currentPhase(),
             currentReason(),
-            (_glowEnd == VoiceProto.END_NONE) ? _lastEndReason : (_glow.isOwing() ? VoiceProto.END_STORAGE_FULL : _glowEnd),
+            effectiveLastEnd(),
             _lastEndEpoch,
             startEp,
             heldSec,
             VoiceProto.HOLD_CAP_SEC,
             pending,
-            System.getDeviceSettings().phoneConnected,
+            cachedPhoneConnected(),
             isPhoneLinked(),
             phoneEp,
             tzLat,
@@ -122,8 +163,8 @@ class VoiceController {
             _touchDisabled,
             _capture.isInterrupted(),
             _launchBlockReason,
-            _glow.isReady() && _glow.isWaiting(),
-            _glowEnd != VoiceProto.END_NONE && _mic.isWhole() && !_mic.isBusy() && !_glow.isOwing()
+            isGlowHeld(),
+            isGlowEnded()
         );
     }
 
@@ -332,6 +373,8 @@ class VoiceController {
 
         configureForegroundBindings();
 
+        // Ordinary recorder is about to initialize Audio.Capture; ensure glow re-initializes next time.
+        _mic.forgetSetup();
         var started = _capture.startSession(nextSeg);
         if (started) {
             _ring.persistFgMeta(1, _capture.segId(), _capture.segEpoch());
@@ -676,6 +719,7 @@ class VoiceController {
     }
 
     public function onMasterTick() as Void {
+        var t0 = timerMs();
         var wasRecording = _capture.isRecording();
         var segSealed = _capture.tick(_ring);
 
@@ -692,6 +736,33 @@ class VoiceController {
         _glow.tick(false);
         syncFaceState();
 
+        // Latch edge and modulo work before checking the tick budget so nothing is silently dropped.
+        if (segSealed) {
+            _flushPending = true;
+            _sealPersistDue = true;
+        }
+        _uiTick++;
+        if ((_uiTick % 240 == 0) && (_capture.isRecording() || _fgMetaDirty)) {
+            _hbDue = true;
+        }
+        if (_highPower && (_uiTick % 4 == 0)) {
+            _refreshDue = true;
+        }
+
+        var dt = timerMs() - t0;
+        var overBudget = dt >= TICK_BUDGET_MS;
+        if (overBudget) {
+            if (_tickDeferred && dt < TICK_HARD_MS) {
+                var batchOnlyD = _capture.isRecording() && !_flushPending && !_ring.needsCompaction();
+                _glowTx.takeTurns(_tx, _ring, batchOnlyD, _capture.isRecording() || _mic.isOpen());
+                _flushPending = false;
+                _tickDeferred = false;
+            } else {
+                _tickDeferred = true;
+            }
+            return;
+        }
+
         // Strictly off-callback compaction: only on the 250ms master timer when BLE transport is idle and ring is empty
         if (_tx.isIdle() && _ring.pendingCount() == 0 && _ring.needsCompaction() && !_mic.isOpen() && !_mic.isBusy()) {
             if (_sessionMetaDirty) {
@@ -704,28 +775,36 @@ class VoiceController {
         }
 
         // Batch into K=8 bursts while recording; flush down to 0 on segment seal, stop, or compaction
-        var batchOnly = _capture.isRecording() && !segSealed && !_ring.needsCompaction();
+        var batchOnly = _capture.isRecording() && !_flushPending && !_ring.needsCompaction();
         _glowTx.takeTurns(_tx, _ring, batchOnly, _capture.isRecording() || _mic.isOpen());
+        _flushPending = false;
+        _tickDeferred = false;
 
-        _uiTick++;
-        if (segSealed) {
+        if (_sealPersistDue) {
+            _sealPersistDue = false;
             if (_sessionMetaDirty) {
                 persistSessionMeta();
             }
             if (_capture.isRecording()) {
-                _ring.persistFgMeta(1, _capture.segId(), _capture.segEpoch());
-                _fgMetaDirty = false;
+                if (_ring.persistFgMeta(1, _capture.segId(), _capture.segEpoch())) {
+                    _fgMetaDirty = false;
+                }
             }
             persistHealthAndQueueStatus();
         }
         // Keep K_FG_META[6] heartbeat fresh every 60s while recording (or flush dirty ACK cursor when idle)
-        if ((_uiTick % 240 == 0) && (_capture.isRecording() || _fgMetaDirty)) {
-            _ring.persistFgMeta(_capture.isRecording() ? 1 : 0, _capture.segId(), _capture.segEpoch());
-            _fgMetaDirty = false;
+        if (_hbDue) {
+            if (_ring.persistFgMeta(_capture.isRecording() ? 1 : 0, _capture.segId(), _capture.segEpoch())) {
+                _hbDue = false;
+                _fgMetaDirty = false;
+            }
         }
 
-        if (_highPower && (_uiTick % 4 == 0)) {
-            refreshIfStale();
+        if (_refreshDue) {
+            _refreshDue = false;
+            if (_highPower) {
+                refreshIfStale();
+            }
         }
     }
 
@@ -839,5 +918,10 @@ class VoiceController {
     (:debug)
     public function testStopTimer() as Void {
         _timer.stop();
+    }
+
+    (:debug)
+    public function testSetView(v as VoiceView) as Void {
+        _view = v.weak();
     }
 }

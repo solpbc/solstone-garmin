@@ -55,7 +55,8 @@ class VoiceTransport {
     private var _backoffUntilMs as Number = 0;
     private var _backoffMs as Number = 2000;
     private var _away as Boolean = false;
-    private var _awayMs as Number = 0;
+    private var _linkSeen as Boolean = false;
+    private var _linkMs as Number = 0;
 
     private var _nextSeq as Number = 0;
     private var _burstSent as Number = 0;
@@ -235,12 +236,12 @@ class VoiceTransport {
             }
         }
 
-        if (_away && (now - _awayMs) < AWAY_RECHECK_MS) {
-            return;
+        if (!_linkSeen || (now - _linkMs) >= AWAY_RECHECK_MS || (now - _linkMs) < 0) {
+            _away = !phoneConnected();
+            _linkMs = now;
+            _linkSeen = true;
         }
-        _away = !phoneConnected();
         if (_away) {
-            _awayMs = now;
             return;
         }
 
