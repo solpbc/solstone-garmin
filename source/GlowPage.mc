@@ -58,7 +58,6 @@ class GlowPage extends WatchUi.View {
     private var _ctrl as VoiceController;
     private var _mic as GlowMic;
     private var _shows as Shows = SHOWS_NOTES;
-    private var _returning as Boolean = false;   // to voice: it stays night until the first sound
     private var _why as NoVoice = HAS_VOICE;     // why there is no voice
     private var _whyMs as Number = 0;
     private var _chosen as Boolean?;             // the mode the owner chose last on this page
@@ -215,7 +214,6 @@ class GlowPage extends WatchUi.View {
     // ---- what it shows ----
 
     public function shows() as Shows { return _shows; }
-    public function isReturning() as Boolean { return _returning; }
     public function isClosing() as Boolean { return _closing; }
     public function noVoice() as NoVoice { return _why; }
     public function isMoving() as Boolean { return _period > 0; }
@@ -237,11 +235,11 @@ class GlowPage extends WatchUi.View {
     public function testDrawnWordKey() as Number { return _drawnWordKey; }
 
     private function isGarden() as Boolean { return _scene.equals("garden"); }
-    private function wantsVoice() as Boolean { return _shows == SHOWS_VOICE || _returning; }
+    private function wantsVoice() as Boolean { return _shows == SHOWS_VOICE; }
     private function isTheFour() as Boolean { return _notes.isTop() && _first == 0; }
 
     // Whether `return to voice` stands under the four.
-    private function canReturn() as Boolean { return _notes.isTop() && _why == HAS_VOICE && !_returning; }
+    private function canReturn() as Boolean { return _notes.isTop() && _why == HAS_VOICE; }
 
     private function say(id as ResourceId) as String {
         var s = _strings[id];
@@ -369,7 +367,9 @@ class GlowPage extends WatchUi.View {
         }
         _mark = null;
         if (_shows == SHOWS_VOICE) {
-            toNotes();
+            if (x >= _w / 4 && x < _w * 3 / 4 && y >= _h * 72 / 100) {
+                toNotes();
+            }
         } else if (_shows == SHOWS_GUIDE) {
             if (y > _h * 72 / 100) {
                 onGuide();
@@ -406,9 +406,6 @@ class GlowPage extends WatchUi.View {
     }
 
     private function choose(row as GlowRow) as Void {
-        if (_returning) {
-            toNotes();
-        }
         if (row.note != null && !_mic.takesNote()) {
             if (!_mic.isCrowded()) {
                 _mic.closeFull();
@@ -432,12 +429,11 @@ class GlowPage extends WatchUi.View {
 
     private function toNotes() as Void {
         _shows = SHOWS_NOTES;
-        _returning = false;
         _chosen = false;
         _mic.want(false);
     }
 
-    // Paper comes with the first sound, so if the microphone fails nothing has to turn back.
+    // Paper comes at once with `microphone is starting`; if the microphone fails, followMic flips back to night.
     private function toVoice() as Void {
         var no = _ctrl.glowNoVoice();
         if (no != HAS_VOICE) {
@@ -448,13 +444,15 @@ class GlowPage extends WatchUi.View {
             guide(true);
             return;
         }
-        _shows = SHOWS_NOTES;
-        _returning = true;
+        _shows = SHOWS_VOICE;
+        _mark = null;
+        _note = null;
         _chosen = true;
         _wordsAt = -1;
         if (_loads == 2) {
             _mic.want(true);
         }
+        pace();
     }
 
     private function onGuide() as Void {
@@ -658,14 +656,16 @@ class GlowPage extends WatchUi.View {
         var voice = _mic.voice();
         if (voice == GlowMic.VOICE_FAILED) {
             _shows = SHOWS_NOTES;
-            _returning = false;
             _touchMs = now;
             _why = NO_VOICE_MIC;
             _whyMs = now;
+            while (!_notes.isTop()) {
+                _notes.back();
+            }
+            relist();
         } else if (voice == GlowMic.VOICE_OFF) {
             _mic.want(true);
         } else if (voice == GlowMic.VOICE_ON && _wordsAt < 0) {
-            _returning = false;
             _shows = SHOWS_VOICE;
             _note = null;
             _wordsAt = _clock;
@@ -760,6 +760,9 @@ class GlowPage extends WatchUi.View {
     }
 
     private function voiceWordKey() as Number {
+        if (_wordsAt < 0) {
+            return -1;
+        }
         var ms = _clock - _wordsAt - WORD_MS / 4;
         var wn = _words.size();
         if (wn == 0 || ms < 0 || ms % WORD_MS >= WORD_LIVES_MS) {
@@ -913,6 +916,7 @@ class GlowPage extends WatchUi.View {
             } else {
                 onPicture(dc, _w / 2, _h * 42 / 100, Graphics.FONT_XTINY, say(Rez.Strings.GlowWaiting), ink(true), true);
             }
+            drawPaperNotes(dc);
         } else if (_shows == SHOWS_GUIDE) {
             drawText(dc, say(_cards[_card]), 15, 70);
             if (_cards.size() > 1) {
@@ -963,7 +967,7 @@ class GlowPage extends WatchUi.View {
         if (isGarden() || _note != null) {
             return null;
         }
-        return isTheFour() ? ((canReturn() || _returning) ? STAR_BELOW : null) : STAR_ABOVE;
+        return isTheFour() ? (canReturn() ? STAR_BELOW : null) : STAR_ABOVE;
     }
 
     private function drawRing(dc as Graphics.Dc, paper as Boolean) as Void {
@@ -989,6 +993,9 @@ class GlowPage extends WatchUi.View {
 
     // One of the owner's words at a time. Ink comes and goes through a warm tan, because white would show on the stars.
     private function drawWord(dc as Graphics.Dc) as Void {
+        if (_wordsAt < 0) {
+            return;
+        }
         var ms = _clock - _wordsAt - WORD_MS / 4;
         var wn = _words.size();
         if (wn == 0 || ms < 0 || ms % WORD_MS >= WORD_LIVES_MS) {
@@ -1100,14 +1107,27 @@ class GlowPage extends WatchUi.View {
         }
     }
 
+    // Quiet `notes` target at the bottom of paper, mirroring `return to voice` on night.
+    private function drawPaperNotes(dc as Graphics.Dc) as Void {
+        var y = _h * 82 / 100;
+        var text = say(Rez.Strings.GlowToNotes);
+        if (_mip) {
+            var lh = dc.getFontHeight(Graphics.FONT_XTINY);
+            var w = dc.getTextWidthInPixels(text, Graphics.FONT_XTINY) + _w / 12;
+            dc.setColor(0xFFFFFF, Graphics.COLOR_TRANSPARENT);
+            dc.fillRoundedRectangle((_w - w) / 2, y - lh / 2, w, lh, lh / 3);
+        }
+        onPicture(dc, _w / 2, y, Graphics.FONT_XTINY, text, ink(true), true);
+    }
+
     // Under the four: the way back to voice, or why there is none, in two lines where the dot is.
     private function drawStrip(dc as Graphics.Dc) as Void {
         var y = _h * 82 / 100;
         var lh = dc.getFontHeight(Graphics.FONT_XTINY);
-        if (canReturn() || _returning) {
-            var text = say(_returning ? Rez.Strings.GlowWaiting : Rez.Strings.GlowReturn);
+        if (canReturn()) {
+            var text = say(Rez.Strings.GlowReturn);
             var w = dc.getTextWidthInPixels(text, Graphics.FONT_XTINY) + _w / 12;
-            if (_mark == MARK_RETURN && !_returning) {
+            if (_mark == MARK_RETURN) {
                 button(dc, [(_w - w) / 2, y - lh / 2, w, lh], text, Graphics.FONT_XTINY, true);
                 return;
             }

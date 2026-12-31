@@ -54,6 +54,7 @@
 
     <string id="GlowRecent">recent</string>
     <string id="GlowReturn">return to voice</string>
+    <string id="GlowToNotes">notes</string>
     <string id="GlowGotIt">got it</string>
     <string id="GlowNext">next</string>
     <string id="GlowWaiting">microphone is starting</string>
@@ -63,7 +64,7 @@
     <string id="GlowFewRoom">watch storage is low · tapping only</string>
     <string id="GlowNoRoom">watch storage is full. open solstone on your phone and keep it nearby so what's saved can move.</string>
     <string id="GlowGuide1">your microphone is on in voice mode. what you share goes into your journal. glows also teach your journal your own voice.</string>
-    <string id="GlowGuide2">the microphone stays on when you lower your wrist. tap the middle to turn it off and pick notes instead.</string>
+    <string id="GlowGuide2">the microphone stays on when you lower your wrist. tap notes to turn it off and pick a note instead.</string>
     <string id="GlowGuide3">swipe up from the bottom to finish. to open a glow, swipe down in the solstone app before you tap start.</string>
     <string id="GlowGuideNotes">pick a note and it goes into your journal. swipe up from the bottom to finish.</string>
     <string id="GlowGuideNoVoice">glow is for notes on this watch, not your voice. pick one and it goes into your journal. swipe up from the bottom to finish.</string>

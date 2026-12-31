@@ -247,13 +247,20 @@ function glowWalk() as Void {
     Test.assertEqual(t.glow.mic.starts, 0);
     Test.assert(!t.app.glowKept().isGuided(false));
     t.tap(50, 83);
-    Test.assert(p.shows() == GlowPage.SHOWS_NOTES && p.isReturning()); // night until there is sound
+    Test.assertEqual(p.shows(), GlowPage.SHOWS_VOICE); // paper immediately with microphone is starting
     Test.assertEqual(t.glow.mic.voice(), GlowMic.VOICE_WAITING);
     Test.assert(new GlowKept().isGuided(true));
     t.run(5000);
-    Test.assert(p.shows() == GlowPage.SHOWS_VOICE && !p.isReturning());
+    Test.assertEqual(p.shows(), GlowPage.SHOWS_VOICE);
     Test.assertEqual(t.glow.mic.voice(), GlowMic.VOICE_ON);
+    // Taps outside the bottom-centre `notes` target leave voice on (middle, edges, above 0.72h).
     t.tap(50, 50);
+    t.tap(10, 83);
+    t.tap(90, 83);
+    t.tap(50, 70);
+    Test.assertEqual(p.shows(), GlowPage.SHOWS_VOICE);
+    Test.assertEqual(t.glow.mic.voice(), GlowMic.VOICE_ON);
+    t.tap(50, 83);
     Test.assertEqual(p.shows(), GlowPage.SHOWS_NOTES);
     t.choice(0);
     t.choice(0);
@@ -262,7 +269,7 @@ function glowWalk() as Void {
     t.run(3000);
     Test.assert(p.taken() == null && !t.glow.mic.isRunning());
     t.tap(50, 83);
-    Test.assert(p.shows() == GlowPage.SHOWS_NOTES && p.isReturning());
+    Test.assertEqual(p.shows(), GlowPage.SHOWS_VOICE); // return to voice shows paper immediately
     Test.assertEqual(t.glow.mic.voice(), GlowMic.VOICE_WAITING);
     t.run(5000);
     Test.assertEqual(p.shows(), GlowPage.SHOWS_VOICE);
@@ -292,7 +299,7 @@ function glowWalk() as Void {
     Test.assertEqual(p.rows()[4].label, note);
     t.tap(50, 83); // only the four have a way back to voice under them
     t.tap(50, 18);
-    Test.assert(p.firstRow() == 4 && !p.isReturning());
+    Test.assert(p.firstRow() == 4 && p.shows() == GlowPage.SHOWS_NOTES);
     t.key(WatchUi.KEY_ESC);
     Test.assert(t.isUp() && p.firstRow() == 0);
     t.swipeUp(60);
@@ -394,12 +401,12 @@ function testGlowWithoutVoice(logger as Test.Logger) as Boolean {
         var whys = [GlowPage.NO_VOICE_JOURNAL, GlowPage.NO_VOICE_WATCH, GlowPage.NO_VOICE_ROOM, GlowPage.NO_VOICE_MIC, GlowPage.NO_ROOM, GlowPage.NO_ROOM];
         Test.assertEqual(p.noVoice(), whys[c]);
         t.tap(50, 83); // nothing to go back to
-        Test.assert(!p.isReturning());
+        Test.assertEqual(p.shows(), (c >= 4) ? GlowPage.SHOWS_NO_ROOM : GlowPage.SHOWS_NOTES);
         if (c == 3) { // but the next try may work
             t.run(5000);
             Test.assertEqual(p.noVoice(), GlowPage.HAS_VOICE);
             t.tap(50, 83);
-            Test.assert(p.isReturning());
+            Test.assertEqual(p.shows(), GlowPage.SHOWS_VOICE);
         }
         t.run(3000);
         Test.assertMessage(t.isUp(), "case " + c);
@@ -468,10 +475,12 @@ function testGlowNotesCloseByThemselves(logger as Test.Logger) as Boolean {
     t.app.lit = true;
     t.app.applyHighPower(true);
     t.run(500);
-    t.tap(50, 50); // the touch that lit it
+    t.tap(50, 83); // the touch that lit it (even on the notes target!)
     Test.assertEqual(t.page().shows(), GlowPage.SHOWS_VOICE);
     t.run(1000);
-    t.tap(50, 50);
+    t.tap(50, 50); // middle tap still leaves voice on
+    Test.assertEqual(t.page().shows(), GlowPage.SHOWS_VOICE);
+    t.tap(50, 83);
     Test.assertEqual(t.page().shows(), GlowPage.SHOWS_NOTES);
     t.closeAndSettle();
     t.glow.check();
@@ -584,7 +593,7 @@ function testGlowEndsItself(logger as Test.Logger) as Boolean {
             t.run(8000);
             if (c == 6) {
                 t.draws = false;
-                t.tap(50, 50);
+                t.tap(50, 83);
                 t.choice(0);
                 t.choice(1);
                 Test.assert(t.page().taken() != null);
@@ -795,7 +804,7 @@ function testGlowOfAnotherJournal(logger as Test.Logger) as Boolean {
         t.app.glowKept().keepWords("r1", TEST_WORDS);
         t.toVoice();
         t.run(5000);
-        t.tap(50, 50);
+        t.tap(50, 83);
         t.choice(0);
         t.choice(0);
         t.run(3000);
@@ -888,7 +897,7 @@ function testGlowWhatIsLostWithTheAppIsSaid(logger as Test.Logger) as Boolean {
         }
         t.glow.disk.refuseSlabsOver = 10;
         if (c == 1) {
-            t.tap(50, 50);
+            t.tap(50, 83);
             t.choice(0);
             t.choice(1);
         } else if (c == 2 || c == 4) {
@@ -966,7 +975,7 @@ function testGlowWhenTheAppIsStopped(logger as Test.Logger) as Boolean {
     var t = new GlowAppBench(testGlowOffer(1, 1, "a"), VoiceProto.LAUNCH_OK);
     t.toVoice();
     t.run(5000);
-    t.tap(50, 50);
+    t.tap(50, 83);
     for (var i = 0; i < 3; i++) {
         t.choice(0);
         t.choice(i);
@@ -1013,7 +1022,7 @@ function testGlowMarkAtTheTop(logger as Test.Logger) as Boolean {
         t.run(1000);
         var p = t.page();
         t.key(WatchUi.KEY_ENTER); // no mark, so it picks nothing
-        Test.assert(p.rows().size() == ((c == 0) ? 4 : 10) && !p.isReturning() && p.taken() == null);
+        Test.assert(p.rows().size() == ((c == 0) ? 4 : 10) && p.shows() == GlowPage.SHOWS_NOTES && p.taken() == null);
         if (c == 0) {
             testMarks(t, WatchUi.KEY_DOWN, [0, 1, 2, 3, back, 0]);
             testMarks(t, WatchUi.KEY_UP, [back, 3, 2]);
@@ -1032,8 +1041,9 @@ function testGlowMarkAtTheTop(logger as Test.Logger) as Boolean {
         testMarks(t, WatchUi.KEY_UP, [(c == 2) ? 3 : back]);
         t.key(WatchUi.KEY_ENTER);
         if (c < 2) {
-            Test.assert(p.isReturning() && p.mark() == null);
-            testMarks(t, WatchUi.KEY_UP, [3]); // no way back stands there now
+            Test.assert(p.shows() == GlowPage.SHOWS_VOICE && p.mark() == null);
+            t.key(WatchUi.KEY_UP); // keys don't mark on paper
+            Test.assert(p.mark() == null);
             t.run(4000);
             Test.assertEqual(p.shows(), GlowPage.SHOWS_VOICE);
             Test.assert(p.mark() == null);
@@ -1045,9 +1055,8 @@ function testGlowMarkAtTheTop(logger as Test.Logger) as Boolean {
     return true;
 }
 
-// Notes instead, while the microphone is still starting.
-(:test)
-function testGlowThinksAgain(logger as Test.Logger) as Boolean {
+(:debug)
+function glowThinksAgainOnce(how as Number) as Void {
     var t = new GlowAppBench(testGlowOffer(1, 1, "a"), VoiceProto.LAUNCH_OK);
     t.app.glowKept().setGuided(true);
     t.app.glowKept().setVoice(false);
@@ -1057,9 +1066,16 @@ function testGlowThinksAgain(logger as Test.Logger) as Boolean {
     t.tap(50, 83);
     t.run(1000);
     var p = t.page();
-    Test.assert(p.isReturning() && t.glow.mic.isRunning());
+    Test.assert(p.shows() == GlowPage.SHOWS_VOICE && t.glow.mic.isRunning());
+    t.tap(50, 50); // stray tap while waiting stays on paper
+    Test.assert(p.shows() == GlowPage.SHOWS_VOICE && t.glow.mic.isRunning());
+    if (how == 0) {
+        t.tap(50, 83); // tap `notes` target while waiting
+    } else {
+        t.key(WatchUi.KEY_ENTER); // START while waiting
+    }
+    Test.assert(p.shows() == GlowPage.SHOWS_NOTES && t.glow.mic.voice() == GlowMic.VOICE_OFF);
     t.choice(0);
-    Test.assert(!p.isReturning() && t.glow.mic.voice() == GlowMic.VOICE_OFF);
     t.choice(0);
     var note = p.taken();
     Test.assert(note != null);
@@ -1071,6 +1087,13 @@ function testGlowThinksAgain(logger as Test.Logger) as Boolean {
     Test.assertEqual(glowOf(t.glow.records(), GlowProto.KIND_VOICE).size(), 0);
     Test.assertEqual(glowOf(t.glow.records(), GlowProto.KIND_NOTE).size(), 1);
     Test.assert(!new GlowKept().isVoice() && t.app.buzzes == 0);
+}
+
+// Notes instead, while the microphone is still starting (via tapping `notes` or pressing START).
+(:test)
+function testGlowThinksAgain(logger as Test.Logger) as Boolean {
+    glowThinksAgainOnce(0);
+    glowThinksAgainOnce(1);
     return true;
 }
 
@@ -1089,14 +1112,14 @@ function testGlowFirstWithoutVoice(logger as Test.Logger) as Boolean {
     testGlowSays(t, 1, "a", ""); // the journal has been updated
     Test.assertEqual(p.noVoice(), GlowPage.HAS_VOICE);
     t.tap(50, 83);
-    Test.assert(p.shows() == GlowPage.SHOWS_GUIDE && !p.isReturning());
+    Test.assertEqual(p.shows(), GlowPage.SHOWS_GUIDE);
     t.run(2000);
     for (var i = 0; i < 3; i++) {
         Test.assertEqual(p.shows(), GlowPage.SHOWS_GUIDE);
         Test.assertEqual(t.glow.mic.starts, 0);
         t.tap(50, 83);
     }
-    Test.assert(p.isReturning() && new GlowKept().isGuided(true));
+    Test.assert(p.shows() == GlowPage.SHOWS_VOICE && new GlowKept().isGuided(true));
     t.run(4000);
     Test.assertEqual(p.shows(), GlowPage.SHOWS_VOICE);
     t.closeAndSettle();
@@ -1236,7 +1259,21 @@ function testGlowPageVoiceWordCycle() as Void {
         }
     }
     Test.assert(sawAppear && sawErase);
+    // Rapid double-tap on the shared 0.82h target (notes -> return to voice before mic stops):
+    // _wordsAt is -1 while VOICE_ON, so immediate onUpdate() MUST NOT flash a stray word!
+    tvCheckDoubleTap(t, p);
     t.closeAndSettle();
+}
+
+(:debug)
+function tvCheckDoubleTap(t as GlowAppBench, p as TestGlowPage) as Void {
+    t.tap(50, 83); // notes (mic starts leaving, still RUNNING)
+    Test.assertEqual(p.shows(), GlowPage.SHOWS_NOTES);
+    t.tap(50, 83); // return to voice immediately (cancels leaving -> VOICE_ON with _wordsAt == -1)
+    Test.assertEqual(p.shows(), GlowPage.SHOWS_VOICE);
+    Test.assertEqual(t.glow.mic.voice(), GlowMic.VOICE_ON);
+    p.onUpdate(t.dc());
+    Test.assertEqual(p.testDrawnWordKey(), -1);
 }
 
 (:debug)
