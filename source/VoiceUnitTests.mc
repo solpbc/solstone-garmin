@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 sol pbc
 
+import Toybox.Application;
 import Toybox.Application.Storage;
 import Toybox.Audio.Capture;
 import Toybox.Graphics;
@@ -1660,6 +1661,107 @@ function testTransportAsksAboutThePhoneOnlyWhenItMatters(logger as Test.Logger) 
     hello.tick(empty, false);
     Test.assertEqual(hello.asked, 1);
     Storage.clearValues();
+    return true;
+}
+
+// What each sender says about the slabs it sends: number, the flags a sender adds, and byte 23.
+(:debug)
+function testWhatItSays(slab as ByteArray) as Array<Number> {
+    var seq = slab.decodeNumber(Lang.NUMBER_FORMAT_UINT32, { :offset => 8, :endianness => Lang.ENDIAN_BIG }).toNumber();
+    var added = VoiceProto.FLAG_ACK_REQ | VoiceProto.FLAG_MORE_PENDING | VoiceProto.FLAG_BG_ORIGIN;
+    return [seq, slab[5] & added, slab[23]] as Array<Number>;
+}
+
+(:debug)
+class TestSentInApp extends VoiceTransport {
+    public var sent as Array<Array<Number>>;
+
+    public function initialize() {
+        sent = [] as Array<Array<Number>>;
+        VoiceTransport.initialize();
+    }
+
+    public function phoneConnected() as Boolean { return true; }
+    protected function transmit(message as ByteArray, gen as Number) as Void {
+        sent.add(testWhatItSays(message));
+        onTxResult(gen, true);
+    }
+}
+
+(:debug)
+class TestSentInBackground extends VoiceBgService {
+    public var sent as Array<Array<Number>>;
+
+    public function initialize() {
+        sent = [] as Array<Array<Number>>;
+        VoiceBgService.initialize();
+    }
+
+    protected function phoneConnected() as Boolean { return true; }
+    protected function stopClock() as Void {}
+    protected function leave(payload as Application.PersistableType) as Void {}
+    protected function transmit(message as ByteArray, gen as Number) as Void {
+        sent.add(testWhatItSays(message));
+        onTxResult(gen, true);
+    }
+}
+
+(:debug)
+function testExpectSent(sent as Array<Array<Number>>, expected as Array<Array<Number>>) as Void {
+    Test.assertEqual(sent.size(), expected.size());
+    for (var i = 0; i < expected.size(); i++) {
+        for (var k = 0; k < 3; k++) {
+            Test.assertEqualMessage(sent[i][k], expected[i][k], "slab " + i + ", value " + k);
+        }
+    }
+}
+
+(:debug)
+function testOneBurst(ring as VoiceStorageRing) as Array<Array<Number>> {
+    var tx = new TestSentInApp();
+    tx.resetCursor(ring.ackedSeq());
+    for (var t = 0; t < 2 * VoiceProto.BURST_SLABS; t++) {
+        tx.tick(ring, false);
+    }
+    return tx.sent;
+}
+
+(:test)
+function testBothSendersMarkTheFirstUnconfirmedSlab(logger as Test.Logger) as Boolean {
+    var ask = VoiceProto.FLAG_ACK_REQ;
+    var mark = VoiceProto.FLAG_MORE_PENDING;
+    var back = VoiceProto.FLAG_BG_ORIGIN;
+    Storage.clearValues();
+    var ring = new TestRing(null);
+    for (var i = 0; i < 10; i++) { // 0 is made alone, and 1 to 9 behind it
+        testAppendOne(ring, i + 1, i);
+    }
+    testExpectSent(testOneBurst(ring), [
+        [0, mark, 2], [1, 0, 1], [2, 0, 1], [3, 0, 1], [4, 0, 1], [5, 0, 1], [6, 0, 1], [7, ask | mark, 1]
+    ] as Array<Array<Number>>);
+    testExpectSent([testWhatItSays(ring.readSlab(0) as ByteArray)] as Array<Array<Number>>, [[0, 0, 2]] as Array<Array<Number>>);
+    Test.assert(ring.onAckConfirmed(4));
+    testExpectSent(testOneBurst(ring), [[5, mark, 1], [6, 0, 1], [7, 0, 1], [8, 0, 1], [9, ask, 1]] as Array<Array<Number>>);
+    // Nothing may say that 6 is the first when 5 only can't be read.
+    ring.badReadKey = 5;
+    testExpectSent(testOneBurst(ring), [[6, 0, 1], [7, 0, 1], [8, 0, 1], [9, ask, 1]] as Array<Array<Number>>);
+    ring.badReadKey = null;
+
+    VoiceProto.writeIntArray(VoiceProto.K_FG_META, [10, 4, 0, 0, 10, 1795651900, 0]);
+    var bg = new TestSentInBackground();
+    bg.onPhoneData({ "a" => 5, "v" => 1 }); // the background's own number counts too
+    testExpectSent(bg.sent, [[6, back | mark, 1], [7, back, 1], [8, back, 1], [9, back | ask, 1]] as Array<Array<Number>>);
+    Storage.deleteValue(6);
+    bg = new TestSentInBackground();
+    bg.onPhoneData({ "a" => 5, "v" => 1 });
+    testExpectSent(bg.sent, [[7, back, 1], [8, back, 1], [9, back | ask, 1]] as Array<Array<Number>>);
+
+    // A short clip on its own asks at once, so it can only say so by how it was made.
+    Test.assert(ring.onAckConfirmed(9));
+    testAppendOne(ring, 11, 10);
+    testExpectSent(testOneBurst(ring), [[10, ask, 2]] as Array<Array<Number>>);
+    Storage.clearValues();
+    logger.debug("Both senders mark the first unconfirmed slab, and no other");
     return true;
 }
 

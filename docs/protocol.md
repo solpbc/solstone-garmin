@@ -71,7 +71,7 @@ local link-status frames (`SLVS`). Glow has its own messages (`SLG1`, § 5).
 | `16..17` | 2 | `int16` | `tzOffsetMin` | Watch local UTC offset in signed minutes at segment start |
 | `18..21` | 4 | `uint32` | `relMs` | Milliseconds elapsed since segment start (clamped to delivered audio duration, max 297,000 ms, when delivered audio falls behind wall time and sets `FLAG_SEG_PARTIAL`) |
 | `22` | 1 | `uint8` | `rateKhz` | Sample rate in kHz (`16` or `8`) |
-| `23` | 1 | `uint8` | `reserved` | Reserved (`0`) |
+| `23` | 1 | `uint8` | `madeWith` | `2` if no other slab was waiting when this one was made, `1` if any was, `0` from watch apps up to 1.2.2. Never changes after that |
 | `24..25` | 2 | `uint16` | `payloadLen` | Exact Ogg Opus payload byte count following byte 27 |
 | `26..27` | 2 | `uint16` | `tag16` | 16-bit sampled integrity tag over payload bytes |
 
@@ -117,6 +117,27 @@ simultaneously. Watch and phone therefore alternate strictly:
    both `FLAG_BG_ORIGIN` and `FLAG_ACK_REQ` are set, the companion waits 2.5
    seconds for the background VM to exit before sending
    `{"a": lastContiguousSeq, "v": 1}` as the next wake doorbell.
+
+### Starting on a phone that has no memory of the watch
+
+An acknowledgement lets the watch go of every slab up to it, so a phone may
+only count slabs it has or slabs an earlier phone confirmed. The watch says
+which those are:
+
+- **The first-unconfirmed mark:** `FLAG_MORE_PENDING` without `FLAG_ACK_REQ`.
+  Both senders set it on the first slab after the last confirmed one, unless
+  that slab ends its burst or wake. No earlier version sends the pair.
+- **`madeWith = 2`:** The slab was made with nothing waiting, so it was the
+  first unconfirmed one. This covers a short clip sent on its own.
+
+Either one tells the phone that every slab before this one is confirmed and
+won't come again, so it starts there, or moves on to there if it was away. A
+slab with `madeWith = 1` and no mark tells it nothing: the phone keeps the slab
+and doesn't answer until a slab says where to start. If the first unconfirmed
+slab can't be read, none does, and the watch keeps them all.
+
+A slab with `madeWith = 0` comes from a watch app that can't say. There the
+phone has to guess: an unanswered watch goes back to its first unconfirmed slab.
 
 ## 4. `SLVS` Local Link-Status Frame (24 Bytes, Big-Endian)
 

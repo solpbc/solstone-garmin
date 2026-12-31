@@ -76,6 +76,10 @@ module VoiceProto {
     const FLAG_MORE_PENDING as Number = 8;
     const FLAG_BG_ORIGIN as Number = 16;
     const FLAG_SEG_PARTIAL as Number = 32;
+    // Header byte 23, set once when a slab is made. FLAG_MORE_PENDING without FLAG_ACK_REQ is the other
+    // way to say that every slab before this one is confirmed (docs/protocol.md § 3).
+    const MADE_WITH_OTHERS_WAITING = 1;
+    const MADE_WITH_NOTHING_WAITING = 2;
 
     // Compile-time log stripping (-r excludes :debug; zero System.println bytecode in release builds)
     (:debug)
@@ -103,7 +107,7 @@ module VoiceProto {
 
     // Stamp 28-byte SLV3 header in-place into bytes 0..27 of a pre-allocated slab (zero extra copy):
     // 0..3: "SLV3" | 4: protoVer | 5: flags | 6..7: segId | 8..11: seq | 12..15: segEpoch |
-    // 16..17: tzOffsetMin (int16) | 18..21: relMs | 22: rateKhz | 23: reserved | 24..25: payloadLen | 26..27: tag16
+    // 16..17: tzOffsetMin (int16) | 18..21: relMs | 22: rateKhz | 23: madeWith | 24..25: payloadLen | 26..27: tag16
     function writeHeaderInPlace(
         slab as ByteArray,
         flags as Number,
@@ -135,7 +139,7 @@ module VoiceProto {
         encOpts[:offset] = 18;
         slab.encodeNumber(relMs, Lang.NUMBER_FORMAT_UINT32, encOpts);
         slab[22] = rateKhz & 0xFF;
-        slab[23] = 0;
+        slab[23] = 0; // commitSlab() says how it was made
         encOpts[:offset] = 24;
         slab.encodeNumber(payloadLen & 0xFFFF, Lang.NUMBER_FORMAT_UINT16, encOpts);
         encOpts[:offset] = 26;

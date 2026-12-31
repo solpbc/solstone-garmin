@@ -23,6 +23,7 @@ all notable changes to `solstone-garmin` are documented in this file.
 - while a session is starting or stopping, the details screen now shows `starting` or `stopping` instead of `ready`, and shows `watch storage is full` if storage fills during a session.
 - when you open solstone right after installing from the Connect IQ Store, it now says it was opened after install and closes after about 2 minutes, instead of saying it was opened from a glance or a watch face.
 - when watch storage is full and the top control reads `details`, pressing start now opens details instead of trying to start a new session.
+- if you changed phones, or reinstalled the solstone app on your phone, while your watch still had audio to send, your phone couldn't always tell which audio was still on your watch. some could be lost, or new clips could stay on the watch until it was full. now the watch tells your phone where to start. this needs the latest solstone app on your phone.
 
 ## [1.2.2] - 2026-12-14
 

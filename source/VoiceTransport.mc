@@ -302,6 +302,8 @@ class VoiceTransport {
                 patchFlags = patchFlags | VoiceProto.FLAG_MORE_PENDING;
             }
             VoiceProto.patchHeaderFlags(slab, patchFlags);
+        } else if (_nextSeq == confirmed + 1) {
+            VoiceProto.patchHeaderFlags(slab, VoiceProto.FLAG_MORE_PENDING); // the first-unconfirmed mark
         }
 
         _gen++;

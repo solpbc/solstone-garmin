@@ -341,6 +341,8 @@ class VoiceBgService extends System.ServiceDelegate {
                 if (moreAfter) {
                     patchFlags = patchFlags | VoiceProto.FLAG_MORE_PENDING;
                 }
+            } else if (_cursor == confirmedSeq() + 1) {
+                patchFlags = patchFlags | VoiceProto.FLAG_MORE_PENDING; // the first-unconfirmed mark
             }
             VoiceProto.patchHeaderFlags(slab, patchFlags);
             _endingSlice = isLastOfSlice;

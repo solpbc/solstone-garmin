@@ -524,6 +524,8 @@ class VoiceStorageRing {
         VoiceProto.writeHeaderInPlace(
             slab, flags, _stageRateKhz, _stageSegId, _headSeq, _stageSegEpoch, _stageTzMin, _stageRelMs, plen, tag16, _encOpts
         );
+        // Never changed again: the phone compares every byte of a slab that comes twice.
+        slab[23] = (pendingCount() == 0) ? VoiceProto.MADE_WITH_NOTHING_WAITING : VoiceProto.MADE_WITH_OTHERS_WAITING;
 
         var slot = _headSeq % VoiceProto.RING_CAP;
         var t0 = System.getTimer();
