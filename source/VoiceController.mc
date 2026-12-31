@@ -422,9 +422,12 @@ class VoiceController {
     public function glowMic() as GlowMic { return _mic; }
     public function glowKept() as GlowKept { return _kept; }
 
-    // Whether the page may open: the phone says there is glow, what is kept belongs to its journal, and nothing
-    // else has the microphone or is about to.
+    // Whether the page may open: glow is enabled in this build, the phone says there is glow, what is kept belongs
+    // to its journal, and nothing else has the microphone or is about to.
     public function canOpenGlow() as Boolean {
+        if (!isGlowEnabled()) {
+            return false;
+        }
         var offer = _glowTx.offer();
         return _launchBlockReason == VoiceProto.LAUNCH_OK && currentPhase() == VoiceProto.PHASE_READY && !_mic.isOpen()
             && offer != null && (offer[0] as Number) == 1 && _kept.isOf(offer[3] as String)
@@ -445,6 +448,7 @@ class VoiceController {
     }
 
     protected function newPage(scene as String) as GlowPage { return new GlowPage(self, scene); }
+    protected function isGlowEnabled() as Boolean { return GLOW_ENABLED; }
     protected function hasGlowVoice() as Boolean { return GLOW_HAS_VOICE; }
 
     public function glowNoVoice() as GlowPage.NoVoice {
@@ -489,7 +493,7 @@ class VoiceController {
             _startHeld = false;
             startRecording();
         }
-        if (offer == null || _mic.isOpen()) {
+        if (!isGlowEnabled() || offer == null || _mic.isOpen()) {
             return;
         }
         var words = _glowTx.words();

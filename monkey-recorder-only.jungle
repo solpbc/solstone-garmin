@@ -1,0 +1,6 @@
+project.manifest = manifest.xml
+
+# Recorder-only build: keeps the tested recorder path intact while disabling glow on every watch.
+base.excludeAnnotations = glowNotesOnly;glowEnabled
+venu441mm.excludeAnnotations = glowVoice;glowEnabled
+venu445mm.excludeAnnotations = glowVoice;glowEnabled

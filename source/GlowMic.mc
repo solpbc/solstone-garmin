@@ -10,7 +10,7 @@ import Toybox.Time;
 // What the microphone hands over, until the next tick. After a chunk that found no room it takes nothing
 // more, so what is kept has no hole in it.
 class GlowMicQueue {
-    private const CAP as Number = 128; // 16 s
+    private const CAP as Number = 128; // ~64 s at 2048 B chunks
     private var _chunks as Array<ByteArray?>;
     private var _read as Number = 0;
     private var _write as Number = 0;
@@ -148,7 +148,7 @@ class GlowMic {
     private const TICK_CHUNKS as Number = 16;
     private const TICK_PAGES as Number = 8;
     private const CLOSE_PAGES as Number = 8;      // the call that closes everything has more to do
-    private const CLOSE_CHUNKS as Number = 32;    // 4 s of sound; more waits only when the app has stood still
+    private const CLOSE_CHUNKS as Number = 32;    // ~16 s of sound at 2048 B chunks; more waits only when the app has stood still
 
     private var _store as GlowStore;
     private var _recorder as VoiceCaptureEngine;
@@ -223,7 +223,7 @@ class GlowMic {
                 :frequency => Audio.FREQ_16_KHZ,
                 :channels => Audio.CHANNEL_MONO
             },
-            :windowSize => 512, // the recorder's 2048 holds the first sound back for 3 s
+            :windowSize => 2048, // 512 only emits the empty Ogg header earlier; first audio takes ~3.15 s either way while 512 quadruples callbacks
             :windowFilledBehavior => Capture.WINDOW_FILLED_CONTINUE,
             :filters => filters
         });

@@ -120,6 +120,7 @@ class TestGlowSender extends GlowSender {
     public var clock as Number = 1000;
     public var connected as Boolean = true;
     public var day as Number = 20000;
+    public var glowAllowed as Boolean = GLOW_ENABLED;
     public var out as ByteArray?;
     public var gen as Number = 0;
 
@@ -135,6 +136,7 @@ class TestGlowSender extends GlowSender {
     protected function phoneConnected() as Boolean { return connected; }
     protected function timerMs() as Number { return clock; }
     protected function today() as Number { return day; }
+    protected function isGlowEnabled() as Boolean { return glowAllowed; }
 }
 
 (:debug)

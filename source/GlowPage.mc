@@ -13,6 +13,11 @@ const GLOW_HAS_VOICE as Boolean = true;
 (:glowNotesOnly)
 const GLOW_HAS_VOICE as Boolean = false;
 
+(:glowEnabled)
+const GLOW_ENABLED as Boolean = true;
+(:glowDisabled)
+const GLOW_ENABLED as Boolean = false;
+
 // The glow page: paper while it is about the owner's voice, night for the notes. It shows what GlowMic does and
 // asks it for things. Each scene is two ready-made pictures, because drawing one takes the watch 0.2 s, and only a few
 // stars and the ring of a touch move over them. Everything it holds goes when it closes.
@@ -85,6 +90,10 @@ class GlowPage extends WatchUi.View {
     private var _scene as String;
     private var _paper as Graphics.BitmapType?;
     private var _night as Graphics.BitmapType?;
+    private var _notesCache as Graphics.BufferedBitmapReference?;
+    private var _notesCacheValid as Boolean = false;
+    private var _notesCacheFailed as Boolean = false;
+    private var _notesCacheBuilds as Number = 0;
     private var _loads as Number = 0;            // of the two pictures, dealt with; the microphone starts after both
     private var _boxes as Array<Array<Number>>;  // precomputed 4 button rects
     private var _coreCount as Number = 0;
@@ -118,6 +127,8 @@ class GlowPage extends WatchUi.View {
     private var _drawnWordKey as Number = -1;
     private var _drawnRadii as Array<Number>;
 
+    private var _openedMs as Number = 0;
+    private var _drawn as Boolean = false;
     private var _drawnMs as Number = 0;          // first
     private var _touchMs as Number = 0;
     private var _litMs as Number;
@@ -187,6 +198,7 @@ class GlowPage extends WatchUi.View {
             _drawnRadii[ci] = -1;
         }
         _touchMs = nowMs();
+        _openedMs = _touchMs;
         _litMs = _touchMs - WAKE_MS;
         _dim = !isLit();
 
@@ -217,7 +229,7 @@ class GlowPage extends WatchUi.View {
     public function isClosing() as Boolean { return _closing; }
     public function noVoice() as NoVoice { return _why; }
     public function isMoving() as Boolean { return _period > 0; }
-    public function holdsPictures() as Boolean { return _paper != null || _night != null; }
+    public function holdsPictures() as Boolean { return _paper != null || _night != null || _notesCache != null; }
     public function firstRow() as Number { return _first; }
     public function rows() as Array<GlowRow> { return _rows; }
     public function mark() as Number? { return _mark; }
@@ -233,6 +245,10 @@ class GlowPage extends WatchUi.View {
     public function testDrawnRadius(i as Number) as Number { return _drawnRadii[i]; }
     (:debug)
     public function testDrawnWordKey() as Number { return _drawnWordKey; }
+    (:debug)
+    public function testNotesCacheBuilds() as Number { return _notesCacheBuilds; }
+    (:debug)
+    public function testHasNotesCache() as Boolean { return _notesCache != null; }
 
     private function isGarden() as Boolean { return _scene.equals("garden"); }
     private function wantsVoice() as Boolean { return _shows == SHOWS_VOICE; }
@@ -271,6 +287,7 @@ class GlowPage extends WatchUi.View {
 
     private function goTo(first as Number) as Void {
         _first = first;
+        _notesCacheValid = false;
         _lines = [] as Array<String>;
         for (var i = first; i < first + PER_PAGE && i < _rows.size(); i++) {
             _lines.add(isTheFour() ? _rows[i].label : fitted(_rows[i].label));
@@ -365,7 +382,10 @@ class GlowPage extends WatchUi.View {
         if (!counts) {
             return;
         }
-        _mark = null;
+        if (_mark != null) {
+            _mark = null;
+            _notesCacheValid = false;
+        }
         if (_shows == SHOWS_VOICE) {
             if (x >= _w / 4 && x < _w * 3 / 4 && y >= _h * 72 / 100) {
                 toNotes();
@@ -437,7 +457,11 @@ class GlowPage extends WatchUi.View {
     private function toVoice() as Void {
         var no = _ctrl.glowNoVoice();
         if (no != HAS_VOICE) {
-            _why = (no == NO_ROOM) ? NO_VOICE_ROOM : no;
+            var nextWhy = (no == NO_ROOM) ? NO_VOICE_ROOM : no;
+            if (nextWhy != _why) {
+                _why = nextWhy;
+                _notesCacheValid = false;
+            }
             return;
         }
         if (!_ctrl.glowKept().isGuided(true)) {
@@ -449,7 +473,8 @@ class GlowPage extends WatchUi.View {
         _note = null;
         _chosen = true;
         _wordsAt = -1;
-        if (_loads == 2) {
+        dropNotesCache();
+        if (_loads == 2 || !_drawn) {
             _mic.want(true);
         }
         pace();
@@ -514,6 +539,7 @@ class GlowPage extends WatchUi.View {
         }
         _note = null;
         _mark = m;
+        _notesCacheValid = false;
         var first = (m == MARK_RETURN) ? 0 : m / PER_PAGE * PER_PAGE;
         if (first != _first) {
             goTo(first);
@@ -526,6 +552,7 @@ class GlowPage extends WatchUi.View {
             return;
         }
         _mark = null;
+        _notesCacheValid = false;
         if (m != MARK_RETURN) {
             choose(_rows[m]);
         } else if (canReturn()) {
@@ -605,14 +632,22 @@ class GlowPage extends WatchUi.View {
 
     // Four times a second, lit or dark, from the app's own timer.
     public function tick() as Void {
-        if (_closing || _drawnMs == 0) {
+        if (_closing) {
             return;
         }
         var now = nowMs();
-        if (_loads < 2) {
-            if (now - _drawnMs < SETTLE_MS || isLoading()) {
-                return;
+        if (_drawn) {
+            if (_loads < 2) {
+                if (now - _drawnMs < SETTLE_MS) {
+                    if (_mic.voice() == GlowMic.VOICE_OFF) {
+                        return;
+                    }
+                } else if (isLoading()) {
+                    return;
+                }
             }
+        } else if (now - _openedMs < SETTLE_MS) {
+            return;
         }
         if (wantsVoice()) {
             followMic(now);
@@ -623,12 +658,14 @@ class GlowPage extends WatchUi.View {
         if (_why == NO_VOICE_MIC) {
             if (now - _whyMs >= WHY_MS) {
                 _why = HAS_VOICE; // the next try may work
+                _notesCacheValid = false;
                 requestRedraw();
             }
         } else if (_why == NO_VOICE_JOURNAL || _why == NO_VOICE_ROOM) {
             var no = _ctrl.glowNoVoice();
             if (no != _why && no != NO_ROOM) {
                 _why = no;
+                _notesCacheValid = false;
                 requestRedraw();
             }
         }
@@ -825,11 +862,17 @@ class GlowPage extends WatchUi.View {
     public function onHide() as Void {
         _hidden = true;
         _drawnValid = false;
+        dropNotesCache();
         pace();
         if (_closing) {
             _paper = null;
             _night = null;
         }
+    }
+
+    private function dropNotesCache() as Void {
+        _notesCache = null;
+        _notesCacheValid = false;
     }
 
     // ---- pictures ----
@@ -864,7 +907,8 @@ class GlowPage extends WatchUi.View {
         } else {
             draw(dc, voice);
         }
-        if (_drawnMs == 0) {
+        if (!_drawn) {
+            _drawn = true;
             _drawnMs = nowMs();
         }
         if (_shows != SHOWS_VOICE) {
@@ -929,7 +973,7 @@ class GlowPage extends WatchUi.View {
         } else if (_shows == SHOWS_NO_ROOM) {
             drawText(dc, say(Rez.Strings.GlowNoRoom), 20, 80);
         } else {
-            drawNotes(dc);
+            drawNotesCached(dc);
         }
         _drawnShows = _shows;
         _drawnRing = (_clock - _ringAt) < RING_MS;
@@ -1078,6 +1122,51 @@ class GlowPage extends WatchUi.View {
         dc.fillRoundedRectangle(-r, _h / 2 - half, r + _w * (round ? 54 : 34) / 1000, 2 * half, r);
         for (var i = 0; i < of; i++) {
             dot(dc, _w * (round ? 34 : 18) / 1000, _h / 2 + (2 * i - of + 1) * _w / 48, i == at);
+        }
+    }
+
+    // Seam for unit-testing Graphics Pool exhaustion fallback without overflowing the simulator pool.
+    protected function createNotesCache() as Graphics.BufferedBitmapReference {
+        return Graphics.createBufferedBitmap({ :width => _w, :height => _h });
+    }
+
+    // Caches the static notes foreground (rounded buttons, labels, page dots, strip) onto a transparent
+    // BufferedBitmap on AMOLED watches so 2 Hz star breathing and 20 FPS touch rings blit in ~1 ms instead of
+    // re-rasterizing shapes and outlined text. Falls back directly to drawNotes(dc) on MIP or pool exhaustion.
+    private function drawNotesCached(dc as Graphics.Dc) as Void {
+        if (_mip || _closing || _note != null || _notesCacheFailed) {
+            drawNotes(dc);
+            return;
+        }
+        try {
+            var cache = _notesCache;
+            if (cache == null) {
+                cache = createNotesCache();
+                _notesCache = cache;
+                _notesCacheValid = false;
+            }
+            var bmp = cache.get() as Graphics.BufferedBitmap?;
+            if (bmp == null) {
+                dropNotesCache();
+                _notesCacheFailed = true;
+                drawNotes(dc);
+                return;
+            }
+            if (!_notesCacheValid || !bmp.isCached()) {
+                var bdc = bmp.getDc();
+                bdc.setColor(Graphics.COLOR_TRANSPARENT, Graphics.COLOR_TRANSPARENT);
+                bdc.clear();
+                bdc.setAntiAlias(true);
+                bdc.setPenWidth(1);
+                drawNotes(bdc);
+                _notesCacheValid = true;
+                _notesCacheBuilds++;
+            }
+            dc.drawBitmap(0, 0, bmp);
+        } catch (_) {
+            dropNotesCache();
+            _notesCacheFailed = true;
+            drawNotes(dc);
         }
     }
 

@@ -35,6 +35,8 @@ class TestRecorder extends TestCapture {
 class TestGlowPage extends GlowPage {
     private var _app as TestGlowApp;
     public var redraws as Number = 0;
+    public var failCacheAlloc as Boolean = false;
+    public var cacheAllocCalls as Number = 0;
 
     public function initialize(app as TestGlowApp, scene as String) {
         _app = app;
@@ -45,6 +47,13 @@ class TestGlowPage extends GlowPage {
     protected function isLit() as Boolean { return _app.lit; }
     protected function pop(slide as WatchUi.SlideType) as Void { _app.pops++; }
     protected function requestRedraw() as Void { redraws++; }
+    protected function createNotesCache() as Graphics.BufferedBitmapReference {
+        cacheAllocCalls++;
+        if (failCacheAlloc) {
+            throw new Graphics.OutOfGraphicsMemoryException("pool full");
+        }
+        return GlowPage.createNotesCache();
+    }
 }
 
 (:debug)
@@ -53,11 +62,13 @@ class TestGlowApp extends VoiceController {
     public var lit as Boolean = true;
     public var pops as Number = 0;
     public var buzzes as Number = 0;
+    public var glowAllowed as Boolean = GLOW_ENABLED;
     public var voiceWatch as Boolean = true;
 
     public function initialize(block as Number) { VoiceController.initialize(block); }
 
     protected function newPage(scene as String) as GlowPage { return new TestGlowPage(self, scene); }
+    protected function isGlowEnabled() as Boolean { return glowAllowed; }
     protected function hasGlowVoice() as Boolean { return voiceWatch; }
     protected function buzz() as Void { buzzes++; }
 }
@@ -1385,5 +1396,182 @@ function testGlowPageDirtyCheckOcclusionAndTimer(logger as Test.Logger) as Boole
 
     // 8. 20 open/close cycles with reused Timer: zero heap growth between cycle 1 and cycle 20!
     testGlowPageTimerReuseLeak();
+    return true;
+}
+
+(:test)
+function testGlowMicStartsScreenDark(logger as Test.Logger) as Boolean {
+    // 1. Voice opened while display is OFF (zero onUpdate calls): mic MUST start after SETTLE_MS without
+    //    allocating bitmaps, capture full voice, and load pictures cleanly once the screen wakes.
+    var t = new GlowAppBench(testGlowOffer(1, 1, "a"), VoiceProto.LAUNCH_OK);
+    t.app.glowKept().setGuided(true);
+    t.app.glowKept().setVoice(true);
+    t.draws = false;
+    t.app.lit = false;
+    t.open();
+    t.run(5000);
+    Test.assertEqual(t.glow.mic.voice(), GlowMic.VOICE_ON);
+    Test.assertEqual(t.glow.mic.starts, 1);
+    Test.assert(!t.page().holdsPictures());
+    // Waking the screen paints and loads both pictures without restarting the mic.
+    t.app.lit = true;
+    t.draws = true;
+    t.page().onPowerChanged(true);
+    t.run(1500);
+    Test.assert(t.page().holdsPictures());
+    Test.assertEqual(t.glow.mic.starts, 1);
+    t.closeAndSettle();
+    t.glow.check();
+    Test.assertEqual(glowOf(t.glow.records(), GlowProto.KIND_VOICE).size(), 1);
+
+    // 2. Notes opened while display is OFF still auto-close after IDLE_MS (never stranded open).
+    t.app.glowKept().setVoice(false);
+    t.draws = false;
+    t.app.lit = false;
+    t.open();
+    t.run(32000);
+    Test.assert(!t.isUp());
+    logger.debug("GlowPage screen-dark mic start & idle close verified");
+    return true;
+}
+
+(:test)
+function testGlowDisabledBlocksOpenAndBle(logger as Test.Logger) as Boolean {
+    // Construct an offer with glow=1, voice=1, matching mark "a", and a NEWER words revision "r2" (offer[4])
+    // so both KIND_WORDS (revision mismatch) and KIND_HELLO (when day advances to 20001) are genuinely due!
+    var offer = [1, 1, "stars", "a", "r2", 20000] as Array<Object>;
+    var t = new GlowAppBench(offer, VoiceProto.LAUNCH_OK);
+    // Reset kept to mark "a" with revision "" so offer[4]="r2" genuinely triggers words.want("r2") when enabled.
+    t.app.glowKept().follow("a");
+
+    // 1. Disabled: stale day (KIND_HELLO due) AND newer revision "r2" (KIND_WORDS due) -> ZERO BLE frames,
+    //    canOpenGlow()==false, openGlow()==null, swipe-down no-op.
+    var txDisabled = new TestGlowSender(t.glow.store);
+    txDisabled.glowAllowed = false;
+    txDisabled.connected = true;
+    txDisabled.day = 20001; // makes offer[5]=20000 stale so KIND_HELLO is genuinely due!
+    t.tx = txDisabled;
+    t.app.glowAllowed = false;
+    t.app.testUseGlow(t.glow.store, t.glow.mic, txDisabled);
+
+    Test.assert(!t.app.canOpenGlow());
+    Test.assert(t.app.openGlow() == null);
+    t.home.pageBack(true);
+    Test.assert(!t.isUp());
+    t.run(10000);
+    Test.assert(txDisabled.out == null);
+    Test.assert(!t.app.isGlowHeld() && !t.app.isGlowEnded());
+
+    // 2. Positive control A (KIND_HELLO): same stale-day setup with glowAllowed=true MUST emit KIND_HELLO.
+    var txHello = new TestGlowSender(t.glow.store);
+    txHello.glowAllowed = true;
+    txHello.connected = true;
+    txHello.day = 20001;
+    t.tx = txHello;
+    t.app.glowAllowed = true;
+    t.app.testUseGlow(t.glow.store, t.glow.mic, txHello);
+    t.run(2000);
+    Test.assert(txHello.out != null);
+    Test.assertEqual((txHello.out as ByteArray)[6], GlowProto.KIND_HELLO);
+
+    // 3. Positive control B (KIND_WORDS): fresh day (20000) with offer[4]="r2" vs kept "" MUST emit KIND_WORDS
+    //    when enabled, and MUST emit nothing when disabled!
+    var txWordsOff = new TestGlowSender(t.glow.store);
+    txWordsOff.glowAllowed = false;
+    txWordsOff.connected = true;
+    txWordsOff.day = 20000;
+    t.tx = txWordsOff;
+    t.app.glowAllowed = false;
+    t.app.testUseGlow(t.glow.store, t.glow.mic, txWordsOff);
+    t.run(3000);
+    Test.assert(txWordsOff.out == null);
+
+    var txWordsOn = new TestGlowSender(t.glow.store);
+    txWordsOn.glowAllowed = true;
+    txWordsOn.connected = true;
+    txWordsOn.day = 20000;
+    t.tx = txWordsOn;
+    t.app.glowAllowed = true;
+    t.app.testUseGlow(t.glow.store, t.glow.mic, txWordsOn);
+    t.run(3000);
+    Test.assert(txWordsOn.out != null);
+    Test.assertEqual((txWordsOn.out as ByteArray)[6], GlowProto.KIND_WORDS);
+
+    // 4. Ordinary recorder path stays fully operational with glow disabled.
+    t.app.glowAllowed = false;
+    txWordsOff.glowAllowed = false;
+    t.tx = txWordsOff;
+    t.app.testUseGlow(t.glow.store, t.glow.mic, txWordsOff);
+    Test.assert(t.app.start());
+    t.run(1000);
+    t.app.stop();
+    t.run(2000);
+    Test.assertEqual(t.app.currentPhase(), VoiceProto.PHASE_READY);
+    logger.debug("GLOW_ENABLED=false guarantee + KIND_HELLO/KIND_WORDS positive controls verified");
+    return true;
+}
+
+(:test)
+function testGlowPageNotesCacheLifecycle(logger as Test.Logger) as Boolean {
+    var t = new GlowAppBench(testGlowOffer(1, 1, "a"), VoiceProto.LAUNCH_OK);
+    t.app.glowKept().setGuided(true);
+    t.app.glowKept().setVoice(false);
+    t.draws = false;
+    t.open();
+    var p = t.page();
+
+    if (Face.isMip()) {
+        p.onUpdate(t.dc());
+        Test.assert(!p.testHasNotesCache());
+        Test.assertEqual(p.testNotesCacheBuilds(), 0);
+    } else {
+        // First draw builds cache once; repeated star/ring frames reuse it (0 rebuilds).
+        p.onUpdate(t.dc());
+        Test.assert(p.testHasNotesCache());
+        Test.assertEqual(p.testNotesCacheBuilds(), 1);
+        for (var i = 0; i < 5; i++) {
+            t.glow.mic.clock += 500;
+            p.onUpdate(t.dc());
+        }
+        Test.assertEqual(p.testNotesCacheBuilds(), 1);
+
+        // Moving mark invalidates cache -> rebuilds on next draw.
+        p.press(WatchUi.KEY_DOWN);
+        p.onUpdate(t.dc());
+        Test.assertEqual(p.testNotesCacheBuilds(), 2);
+
+        // Touch clearing mark invalidates cache -> rebuilds on next draw.
+        p.touch(20, 20);
+        p.onUpdate(t.dc());
+        Test.assertEqual(p.testNotesCacheBuilds(), 3);
+
+        // Entering voice drops cache immediately so it never shares Graphics Pool with paper.
+        t.tap(50, 82);
+        Test.assertEqual(p.shows(), GlowPage.SHOWS_VOICE);
+        Test.assert(!p.testHasNotesCache());
+
+        // Switching back to notes recreates cache cleanly, and onHide() frees it.
+        t.tap(50, 82);
+        Test.assertEqual(p.shows(), GlowPage.SHOWS_NOTES);
+        p.onUpdate(t.dc());
+        Test.assert(p.testHasNotesCache());
+        p.onHide();
+        Test.assert(!p.testHasNotesCache());
+
+        // Pool exhaustion fallback: OutOfGraphicsMemoryException falls back cleanly to direct draw
+        // without crashing and latches _notesCacheFailed so subsequent frames don't retry-thrash.
+        p.onShow();
+        p.failCacheAlloc = true;
+        var allocsBefore = p.cacheAllocCalls;
+        p.onUpdate(t.dc());
+        Test.assert(!p.testHasNotesCache());
+        Test.assertEqual(p.cacheAllocCalls, allocsBefore + 1);
+        p.onUpdate(t.dc());
+        Test.assertEqual(p.cacheAllocCalls, allocsBefore + 1);
+    }
+    p.leave();
+    t.afterwards();
+    Test.assert(!p.testHasNotesCache() && !p.holdsPictures());
+    logger.debug("GlowPage _notesCache hit/invalidation/drop/pool-fallback lifecycle verified");
     return true;
 }

@@ -96,11 +96,13 @@ device-specific launch crashes:
    second consecutive degraded window rather than looping re-inits.
 
    Glow (`GlowMic`) is the exception: its microphone goes off with every turn to
-   notes, and it uses `:windowSize => 512`, because 2048 holds the first sound
-   back for 3 s. So it sets `Audio.Capture` up at each start, and calls
-   `VoiceCaptureEngine`'s `forgetSetup()`. Glow and a voice session never have
-   the microphone at the same time, and it rests 1,000 ms between them. `Capture.stop()` freezes the app for
-   a moment, so the page first shows that the microphone goes off.
+   notes, and uses `:windowSize => 2048` like the recorder (512 only emits the
+   empty Ogg header earlier; real audio takes ~3.15 s at 512, 1024, and 2048
+   while 512 quadruples callbacks). So it sets `Audio.Capture` up at each start,
+   and calls `VoiceCaptureEngine`'s `forgetSetup()`. Glow and a voice session
+   never have the microphone at the same time, and it rests 1,000 ms between
+   them. `Capture.stop()` freezes the app for a moment, so the page first shows
+   that the microphone goes off.
 3. **Strict half-duplex BLE messaging:** Never let watch and phone transmit at
    the same time. Keep strictly one `Communications.transmit(slab, {}, new
    Listener(weakRef, gen))` in flight (always pass `{}` options, never `null`,

@@ -91,6 +91,7 @@ class GlowSender {
     protected function phoneConnected() as Boolean { return System.getDeviceSettings().phoneConnected; }
     protected function timerMs() as Number { return System.getTimer(); }
     protected function today() as Number { return Time.now().value() / DAY; }
+    protected function isGlowEnabled() as Boolean { return GLOW_ENABLED; }
 
     // [glow, voice, scene, pairing mark, words revision, day]
     public function offer() as Array<Object>? { return _offer; }
@@ -176,9 +177,10 @@ class GlowSender {
     }
 
     private function start(now as Number, recording as Boolean) as Boolean {
+        var enabled = isGlowEnabled();
         var waiting = _store.isReady() && _store.items().size() > 0;
-        var hello = !recording && isHelloDue(now);
-        if (!waiting && !hello && (recording || !_words.isDue(now))) {
+        var hello = enabled && !recording && isHelloDue(now);
+        if (!waiting && !hello && (!enabled || recording || !_words.isDue(now))) {
             return false;
         }
         var paused = _pauseMs != 0 && !_pauseOver && now - _pausedMs < _pauseMs;
@@ -195,7 +197,7 @@ class GlowSender {
                 _helloMs = now;
             }
             _hellos++;
-        } else if (recording || paused || !_words.isDue(now)) {
+        } else if (!enabled || recording || paused || !_words.isDue(now)) {
             return false;
         }
         _asksWords = !hello;

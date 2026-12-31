@@ -40,7 +40,7 @@ while IFS= read -r f; do
   fi
 done < <({
   find source scripts docs resources* -type f \( -name '*.mc' -o -name '*.sh' -o -name '*.xml' -o -name '*.svg' -o -name '*.md' \)
-  find . -maxdepth 1 -type f \( -name 'manifest.xml' -o -name 'monkey.jungle' -o -name 'Makefile' -o -name '*.md' \)
+  find . -maxdepth 1 -type f \( -name 'manifest.xml' -o -name '*.jungle' -o -name 'Makefile' -o -name '*.md' \)
 })
 
 # 3. Verify manifest declares strictly the 3 allowed permissions (AudioInput, Background, Communications)

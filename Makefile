@@ -8,6 +8,13 @@ CIQ_WRAPPER ?=
 MONKEYC     := $(if $(CIQ_WRAPPER),$(CIQ_WRAPPER) monkeyc,monkeyc)
 DEVICE      ?= fr970
 TEST_DEVICES ?= fr970 fenix8solar47mm venu441mm venux1
+GLOW        ?= 1
+ifneq ($(GLOW),0)
+ifneq ($(GLOW),1)
+$(error GLOW must be 0 or 1 (got '$(GLOW)'))
+endif
+endif
+JUNGLE      := $(if $(filter 0,$(GLOW)),monkey-recorder-only.jungle,monkey.jungle)
 BIN_DIR     := bin
 EPHEMERAL_KEY := $(BIN_DIR)/.ephemeral_dev_key.der
 
@@ -43,17 +50,17 @@ install:
 	@echo "Toolchain ready. Run 'make ci' to build all 23 watches and run simulator tests."
 
 build: $(KEY_DEP) | $(BIN_DIR)
-	$(MONKEYC) -d $(DEVICE) -f monkey.jungle -o $(BIN_DIR)/solstone-$(DEVICE).prg -y $(EFFECTIVE_KEY) $(RELEASE_FLAGS) --build-stats 0
+	$(MONKEYC) -d $(DEVICE) -f $(JUNGLE) -o $(BIN_DIR)/solstone-$(DEVICE).prg -y $(EFFECTIVE_KEY) $(RELEASE_FLAGS) --build-stats 0
 
 build-debug: $(KEY_DEP) | $(BIN_DIR)
-	$(MONKEYC) -d $(DEVICE) -f monkey.jungle -o $(BIN_DIR)/solstone-$(DEVICE)-debug.prg -y $(EFFECTIVE_KEY) $(DEBUG_FLAGS) --build-stats 0
+	$(MONKEYC) -d $(DEVICE) -f $(JUNGLE) -o $(BIN_DIR)/solstone-$(DEVICE)-debug.prg -y $(EFFECTIVE_KEY) $(DEBUG_FLAGS) --build-stats 0
 
 build-all: $(KEY_DEP) | $(BIN_DIR)
 	@set -euo pipefail; \
 	mkdir -p $(BIN_DIR)/fleet; \
 	pass=0; warn_total=0; \
 	for d in $(ALL_DEVICES); do \
-		if ! out=$$($(MONKEYC) -d "$$d" -f monkey.jungle -o "$(BIN_DIR)/fleet/solstone-$$d.prg" -y "$(EFFECTIVE_KEY)" $(RELEASE_FLAGS) 2>&1); then \
+		if ! out=$$($(MONKEYC) -d "$$d" -f $(JUNGLE) -o "$(BIN_DIR)/fleet/solstone-$$d.prg" -y "$(EFFECTIVE_KEY)" $(RELEASE_FLAGS) 2>&1); then \
 			echo "  FAIL  $$d" >&2; \
 			printf '%s\n' "$$out" >&2; \
 			exit 1; \
@@ -65,14 +72,14 @@ build-all: $(KEY_DEP) | $(BIN_DIR)
 		if [ "$$w" -ne 0 ]; then printf '%s\n' "$$out" >&2; exit 1; fi; \
 		pass=$$((pass + 1)); \
 	done; \
-	echo "Built $$pass/23 microphone-equipped watches with $$warn_total warnings."
+	echo "Built $$pass/23 microphone-equipped watches with $$warn_total warnings (jungle=$(JUNGLE))."
 
 package: | $(BIN_DIR)
 	@if [ -z "$(DEV_KEY)" ]; then \
 		echo "error: DEV_KEY=/path/to/developer_key.der is required for 'make package' (never sign a store .iq with an ephemeral key)" >&2; \
 		exit 2; \
 	fi
-	$(MONKEYC) -e -f monkey.jungle -o $(BIN_DIR)/solstone.iq -y $(DEV_KEY) $(RELEASE_FLAGS)
+	$(MONKEYC) -e -f $(JUNGLE) -o $(BIN_DIR)/solstone.iq -y $(DEV_KEY) $(RELEASE_FLAGS)
 	@ls -lh $(BIN_DIR)/solstone.iq
 
 format:
